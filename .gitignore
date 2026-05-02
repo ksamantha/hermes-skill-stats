@@ -21,5 +21,8 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Keep data/ tracked by git
+# Keep data/ tracked by git — but NOT the binary DB files
 !data/
+data/stats.db
+data/stats.db-shm
+data/stats.db-wal
