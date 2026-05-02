@@ -1,0 +1,15 @@
+# Hermes Skill Stats — 用户配置示例
+# 复制到 ~/.hermes/hss_config.yaml 并修改
+# 未设置的字段将使用 config.yaml 中的默认值
+
+# 日志保留 180 天（覆盖默认的 90 天）
+# log:
+#   retention_days: 180
+
+# 轮询间隔改为 60 秒
+# polling:
+#   interval_seconds: 60
+
+# 使用 8080 端口
+# server:
+#   port: 8080

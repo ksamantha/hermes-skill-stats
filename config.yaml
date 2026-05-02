@@ -1,0 +1,23 @@
+# Hermes Skill Stats — 默认配置
+# 用户可通过 ~/.hermes/hss_config.yaml 覆盖任意字段
+
+# 操作日志配置
+log:
+  path: "~/.hermes/logs/skill_ops.log"
+  max_size_mb: 10
+  max_files: 5
+  retention_days: 90
+
+# UI 轮询配置
+polling:
+  interval_seconds: 30
+  dashboard_auto_refresh: true
+
+# Web 服务配置
+server:
+  host: "127.0.0.1"
+  port: 8742
+
+# 路径配置
+skills_root: "~/.hermes/skills"
+data_dir: "data"
