@@ -330,6 +330,17 @@ def run_tests(python: str) -> None:
             if line.strip().startswith("FAILED"):
                 warn(line.strip())
 
+def _exec_py(python: str, code: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    """将 Python 代码写入临时文件并执行（避免 -c 的引号转义问题）。"""
+    import tempfile
+    tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, prefix="hss_")
+    tmp.write(code)
+    tmp.close()
+    try:
+        return run([python, tmp.name], capture=True, check=False, cwd=cwd or PROJECT_DIR)
+    finally:
+        os.unlink(tmp.name)
+
 # ── 步骤 4：初始化基线
 def initialize_snapshot(python: str, skip: bool = False) -> bool:
     step(4, 6, "初始化快照")
@@ -348,24 +359,20 @@ def initialize_snapshot(python: str, skip: bool = False) -> bool:
         info("检测到已有基线数据，增量快照")
         spinner = Spinner("增量快照 ...")
         spinner.start()
-        code = textwrap.dedent(r"""
-import sys; sys.path.insert(0, '.')
-from src.snapshot import snapshot
-from src.log import OpsLog
-from src.db import StatsDB
-from src.config import load_config
-cfg = load_config()
-r = snapshot(cfg.skills_root, cfg.data_dir)
-if r.get('error'):
-    print(f'ERROR: {r.get(\"error\")}')
-elif r.get('empty'):
-    print('No changes')
-else:
-    for s, i in r.get('changes', {}).items():
-        print(f'{i[\"action\"]}: {s}')
-print(f'ENTRIES:{r.get(\"entries\", 0)}')
-""")
-        result = run([python, "-c", code], capture=True, check=False)
+        code = (
+            'import sys; sys.path.insert(0, ".")\n'
+            "from src.snapshot import snapshot\n"
+            "from src.config import load_config\n"
+            "cfg = load_config()\n"
+            "r = snapshot(cfg.skills_root, cfg.data_dir)\n"
+            'if r.get("error"): print(f\'ERROR: {r["error"]}\')\n'
+            'elif r.get("empty"): print("No changes")\n'
+            "else:\n"
+            "    for s, i in r.get('changes', {}).items():\n"
+            "        print(f'{i[\"action\"]}: {s}')\n"
+            'print(f\'ENTRIES:{r.get("entries", 0)}\')\n'
+        )
+        result = _exec_py(python, code)
         spinner.stop(result.returncode == 0)
         out = result.stdout
         if "ERROR:" in out:
@@ -388,22 +395,21 @@ print(f'ENTRIES:{r.get(\"entries\", 0)}')
 
     spinner = Spinner("建立初始基线 (hss snapshot --init) ...")
     spinner.start()
-    code = textwrap.dedent(r"""
-import sys; sys.path.insert(0, '.')
-from src.snapshot import snapshot
-from src.log import OpsLog
-from src.db import StatsDB
-from src.config import load_config
-cfg = load_config()
-r = snapshot(cfg.skills_root, cfg.data_dir, init=True)
-if r.get('error'):
-    print(f'ERROR: {r.get(\"error\")}')
-elif r.get('empty'):
-    print('EMPTY: no skills found')
-else:
-    print(f'OK: bundled={r.get(\"bundled_count\", 0)} user={r.get(\"user_count\", 0)} total={r[\"entries\"]}')
-""")
-    result = run([python, "-c", code], capture=True, check=False)
+    code = (
+        'import sys; sys.path.insert(0, ".")\n'
+        "from src.snapshot import snapshot\n"
+        "from src.config import load_config\n"
+        "cfg = load_config()\n"
+        "r = snapshot(cfg.skills_root, cfg.data_dir, init=True)\n"
+        'if r.get("error"): print(f\'ERROR: {r["error"]}\')\n'
+        'elif r.get("empty"): print("EMPTY: no skills found")\n'
+        "else:\n"
+        '    bundled = r.get("bundled_count", 0)\n'
+        '    user = r.get("user_count", 0)\n'
+        '    total = r["entries"]\n'
+        "    print(f'OK: bundled={bundled} user={user} total={total}')\n"
+    )
+    result = _exec_py(python, code)
     spinner.stop(result.returncode == 0)
     out = result.stdout
     if "ERROR:" in out:
