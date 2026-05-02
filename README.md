@@ -1,17 +1,17 @@
 # Hermes Skill Stats · `hss`
 
-> 🔭 对 Hermes Agent Skills 的变更追踪、使用统计、文档浏览——CLI + 实时 Web Dashboard。
+> 🔭 对 Hermes Agent 和 OpenClaw 的 Skills 进行变更追踪、使用统计、文档浏览——CLI + 实时 Web Dashboard。
 
-[![Version](https://img.shields.io/badge/version-1.0.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-1.0.1-blue)](#)
 [![Tests](https://img.shields.io/badge/tests-92_passed-brightgreen)](#)
 [![Python](https://img.shields.io/badge/python-3.10+-blue)](#)
 [![License](https://img.shields.io/badge/license-MIT-green)](#)
 
 ---
 
-## 项目状态：✅ v1.0.0 已完成
+## 项目状态：🔄 v1.0.1 开发中
 
-**92 个测试全部通过** | 7 个里程碑 | 40 个任务 | 22 次提交
+**v1.0.0 已完成** | **v1.0.1 新增** 双平台支持（Hermes + OpenClaw） | 4 个新增里程碑 | ~19 个任务
 
 ---
 
@@ -57,31 +57,46 @@
 4. Dashboard 轮询    30 秒自动刷新（只读）
 ```
 
-#### 架构
+#### 架构（v1.0.1：多源）
 
 ```
-~/.hermes/skills/  ──watch──▶  hss watch
-       │                            │
-       ├────────────────▶  hss snapshot  ──▶  skill_ops.log (JSONL)
-       │                            │              │
-       ▼                            ▼              ▼
-  data/skills/ (Git)        SQLite (stats.db)  ◀── hss db-sync
-                                                      │
-                                                      ▼
-                                                hss serve (FastAPI)
-                                                      │
-                                                ┌─────┴─────┐
-                                                │  API + UI  │
-                                                └───────────┘
+┌─ hermes        ~/.hermes/skills/                          ─┐
+├─ openclaw-builtin    npm-global/.../openclaw/skills/        │
+├─ openclaw-installed  ~/.openclaw/skills/                    │
+└─ openclaw-workspace  ~/.openclaw/workspace/skills/          │
+         │                       │
+  hss watch (逐源)        hss snapshot (逐源循环)
+         │                       │
+         ▼                       ▼
+    skill_ops.log (JSONL)  ◀── OpLog (含 platform 字段)
+              │
+              ▼
+    SQLite (stats.db)  ◀── hss db-sync (Schema v3)
+              │
+      hss serve (FastAPI, 支持 ?platform= 过滤)
+              │
+        Dashboard (平台切换器: All / Hermes / OpenClaw)
 ```
 
 ---
+
+### 🔥 v1.0.1 新增 / 计划中
+
+| 功能 | 状态 | 说明 |
+|------|------|------|
+| **双平台支持** | 📋 已规划 | Hermes + OpenClaw 统一统计 |
+| **多源配置** | 📋 已规划 | `config.yaml` 支持 4 个 skill 来源 |
+| **OpenClaw Plugin Hook** | 📋 已规划 | `after_tool_call` 精确 skill 使用追踪 |
+| **Dashboard 平台切换器** | 📋 已规划 | All / Hermes / OpenClaw 筛选 |
+| **CLI --platform 过滤** | 📋 已规划 | stats/info/list/log 跨平台查询 |
+| **Schema v3 升级** | 📋 已规划 | SQLite + platform 列，复合主键 |
 
 ### ⚠️ 已知限制
 
 | 限制 | 说明 |
 |------|------|
-| **使用检测非精确** | `hss watch` 通过 IN_ACCESS 检测 SKILL.md 被读取。同一会话内 Hermes 使用内存缓存时不触发文件读取，导致漏计。可通过 `hss track-use` 手动补充。 |
+| **使用检测非精确** | `hss watch` 通过 IN_ACCESS 检测 SKILL.md 被读取。同一会话内 Agent 使用内存缓存时不触发文件读取，导致漏计。可通过 `hss track-use` 手动补充；OpenClaw 可通过 `after_tool_call` 插件 Hook 精确追踪。 |
+| **OpenClaw 知识型 Skill** | 纯知识型 Skill（无工具注册）无法通过 Hook 追踪，仍依赖 inotify 近似。 |
 | **不支持 Windows** | `fcntl.flock` 文件锁仅限 Linux/macOS |
 | **单人使用** | 无用户认证，Web 默认绑定 127.0.0.1 |
 | **无 WebSocket** | 实时更新依赖轮询（30 秒间隔），非推送 |
@@ -154,41 +169,47 @@ hss track-use humanizer    # 手动记录使用
 
 ---
 
-## 项目结构
+## 项目结构（v1.0.1）
 
 ```
 hermes-skill-stats/
 ├── src/                     # 源代码 (12 模块)
-│   ├── cli.py               # 命令路由 (11 个子命令)
-│   ├── log.py               # JSONL 操作日志 (读写/轮转/清理)
-│   ├── db.py                # SQLite 统计 (Schema/同步/查询)
-│   ├── config.py            # YAML 配置加载 (三级优先级)
-│   ├── diff.py              # 树级 SHA256 哈希对比
-│   ├── snapshot.py          # 快照引擎 (init/incre/rename/git)
-│   ├── stats.py             # CLI 统计格式化
-│   ├── info.py              # CLI Skill 详情
+│   ├── cli.py               # 命令路由 (+ --platform 参数)
+│   ├── log.py               # JSONL 操作日志 (+ platform 字段)
+│   ├── db.py                # SQLite 统计 (Schema v3: + platform 列)
+│   ├── config.py            # YAML 配置加载 (+ sources 多源模式)
+│   ├── diff.py              # 树级 SHA256 哈希对比 (+ symlink 解析)
+│   ├── snapshot.py          # 快照引擎 (+ 多源循环)
+│   ├── stats.py             # CLI 统计格式化 (+ platform 过滤)
+│   ├── info.py              # CLI Skill 详情 (+ 多源路由)
 │   ├── server.py            # FastAPI 应用入口
-│   ├── api.py               # 10 API 端点 + Markdown 渲染 + 日志分桶
-│   └── watcher.py           # watchdog 双通道文件监听
+│   ├── api.py               # API 端点 (+ 平台参数)
+│   └── watcher.py           # watchdog 多目录监听
 ├── templates/               # Jinja2 模板 (4 个页面)
-│   ├── base.html            # 基础布局 + 导航栏 + CDN
-│   ├── dashboard.html       # 仪表板首页
-│   ├── skills.html          # Skills 分类列表
-│   └── skill_detail.html    # Skill 详情页
-├── static/app.css           # 全局样式 (~350 行)
-├── tests/                   # 测试 (92 个用例, 8 个文件)
+│   ├── base.html            # 基础布局 (+ 平台切换器)
+│   ├── dashboard.html       # 仪表板首页 (+ 平台筛选)
+│   ├── skills.html          # Skills 分类列表 (+ 平台列)
+│   └── skill_detail.html    # Skill 详情页 (+ 平台标签)
+├── static/app.css           # 全局样式 (~350 行, + 平台标签色)
+├── plugins/
+│   └── hss-skill-tracker/   # 🔥 v1.0.1: OpenClaw 使用追踪插件
+├── tests/                   # 测试 (92 + ~30 个新用例)
 ├── scripts/                 # 工具脚本
-│   ├── deploy.py            # 一键部署脚本（核心）
-│   ├── deploy.sh            # 部署入口（shell 封装）
-│   └── verify.py            # 端到端验证脚本
-├── data/skills/             # Skills 文件镜像 (Git 追踪)
-├── data/stats.db            # SQLite 数据库 (gitignored)
-├── config.yaml              # 默认配置
-└── docs/ (项目根目录)
-    ├── FEASIBILITY.md       # 可行性分析
-    ├── REQUIREMENTS.md      # 需求说明 (F1-F17)
+│   ├── deploy.py
+│   ├── deploy.sh
+│   └── verify.py
+├── data/skills/
+│   ├── hermes/              # Hermes 源镜像
+│   ├── openclaw-builtin/    # OpenClaw 内置镜像
+│   ├── openclaw-installed/  # OpenClaw 已安装镜像
+│   └── openclaw-workspace/   # OpenClaw 工作区镜像
+├── data/stats.db            # SQLite 数据库 (v3 schema)
+├── config.yaml              # 默认配置 (含 sources 多源)
+└── docs/
+    ├── FEASIBILITY.md
+    ├── REQUIREMENTS.md      # 需求说明 (F1-F21)
     ├── DESIGN.md            # 架构设计
-    └── TASKS.md             # 任务分解 (40 个任务, 7 个里程碑)
+    └── TASKS.md             # 任务分解
 ```
 
 ---
@@ -210,7 +231,7 @@ hermes-skill-stats/
 
 ---
 
-## 配置
+## 配置（v1.0.1：多源）
 
 编辑 `config.yaml`，或创建 `~/.hermes/hss_config.yaml` 覆盖：
 
@@ -229,7 +250,43 @@ server:
   host: "127.0.0.1"
   port: 8742
 
-skills_root: "~/.hermes/skills"
+# 多源配置（v1.0.1）
+# 未配置 sources 时回退到 skills_root 单源模式
+sources:
+  hermes:
+    label: "Hermes Agent"
+    skills_root: "~/.hermes/skills"
+    category_provider: filesystem
+    platform: hermes
+    compact: false
+    watch_enabled: true
+
+  openclaw-builtin:
+    label: "OpenClaw Built-in"
+    skills_root: "~/.npm-global/lib/node_modules/openclaw/skills"
+    category_provider: fixed
+    platform: openclaw
+    compact: true
+    readonly: true
+    watch_enabled: false
+
+  openclaw-installed:
+    label: "OpenClaw Installed"
+    skills_root: "~/.openclaw/skills"
+    category_provider: fixed
+    platform: openclaw
+    compact: true
+    watch_enabled: true
+
+  openclaw-workspace:
+    label: "OpenClaw Workspace"
+    skills_root: "~/.openclaw/workspace/skills"
+    category_provider: fixed
+    platform: openclaw
+    compact: true
+    resolve_symlinks: true
+    watch_enabled: true
+
 data_dir: "data"
 ```
 
@@ -285,8 +342,8 @@ a4b7449 📝 docs: Web Dashboard 需求
 ## 文档
 
 - [可行性分析](FEASIBILITY.md) — 4 种方案对比
-- [需求说明](REQUIREMENTS.md) — F1-F17 完整功能需求
-- [架构设计](DESIGN.md) — 模块级设计 + 代码骨架
+- [需求说明](REQUIREMENTS.md) — F1-F21 完整功能需求（v1.0.1 新增 F18-F21）
+- [架构设计](DESIGN.md) — 模块级设计 + 代码骨架（v1.0.1 多源架构）
 - [任务分解](TASKS.md) — 40 个任务 + 检查点
 
 ---

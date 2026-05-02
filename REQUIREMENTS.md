@@ -4,12 +4,13 @@
 
 **项目名称**：Hermes Skill Stats（简称 `hss`）
 
-**一句话描述**：对 Hermes Agent 的 Skills 进行变更追踪、统计分析、详情查看的 CLI 工具 + 实时 Web Dashboard。
+**一句话描述**：对 Hermes Agent 和 OpenClaw 的 Skills 进行变更追踪、统计分析、详情查看的 CLI 工具 + 实时 Web Dashboard。
 
 **核心价值**：
 1. **审计追溯**：通过操作日志完整记录每个 Skill 的创建、修改、删除历史
-2. **可视化洞察**：Web Dashboard 实时展示统计、排名、趋势，自动刷新数据
-3. **Skill 浏览**：按分类浏览所有 Skill，查看完整文档内容（介绍、使用方法、场景等）
+2. **可视化洞察**：Web Dashboard 实时展示统计、排名、趋势，自动刷新数据，支持跨平台筛选
+3. **Skill 浏览**：按分类/平台浏览所有 Skill，查看完整文档内容（介绍、使用方法、场景等）
+4. **双平台统一**：一套 CLI + Dashboard 同时管理 Hermes Agent 和 OpenClaw 的 Skill 生态
 
 **用户角色**：单个开发者（本人使用），不涉及多用户/权限控制。
 
@@ -18,27 +19,57 @@
 ## 总体架构
 
 ```
-~/.hermes/skills/  ──watch──▶  hss watch (inotify 实时监听)
-       │                            │
-       │ (手动)                      ▼
-       ├──────────────▶  hss snapshot ──▶  skill_ops.log (JSONL 操作日志)
-       │                            │           │
-       ▼                            ▼           ▼ log replay
-  data/skills/ (git)        SQLite (stats.db)  ◀── hss db-sync
-                                                    │
-                                                    ▼
-                                              hss serve (FastAPI)
-                                                    │
-                                              ┌─────┴─────┐
-                                              │  API + UI  │
-                                              │(实时轮询刷新)│
-                                              └───────────┘
+                    ┌────────────────────────────────────────────┐
+                    │  多源 Skill 目录（三平台四来源）            │
+                    │                                            │
+                    │  ~/.hermes/skills/                        │
+                    │  ~/.npm-global/.../openclaw/skills/       │
+                    │  ~/.openclaw/skills/                      │
+                    │  ~/.openclaw/workspace/skills/            │
+                    └──────────┬──────────────────────┬─────────┘
+                               │                      │
+                    (inotify)  │              (手动)   │
+                    hss watch  │              hss snapshot
+                         │     │                      │
+                         │     │                      │
+                  ┌──────┴─────┴──────────────────────▼──────┐
+                  │           skill_ops.log (JSONL)           │  ← unified event log
+                  │   ~/.hermes/logs/ 带 platform 字段         │     含 platform 标签
+                  └──────────────────────┬─────────────────────┘
+                                         │
+                             增量同步     │  hss db-sync
+                                         ▼
+                    ┌──────────────────────────────────────────┐
+                    │      stats.db (SQLite) WAL 模式           │
+                    │   data/stats.db                          │
+                    │   5 表 8 索引, 含 platform 字段           │
+                    └──────────────────────┬───────────────────┘
+                                           │
+                                    SQL 查询
+                                           ▼
+                    ┌──────────────────────────────────────────┐
+                    │     hss serve (FastAPI)                   │
+                    │     支持 ?platform= 过滤                  │
+                    │     Markdown → HTML                      │
+                    └──────────────────────┬───────────────────┘
+                                           │ HTTP
+                                           ▼
+                    ┌──────────────────────────────────────────┐
+                    │    浏览器 Dashboard                       │
+                    │    + platform 切换器                      │
+                    │    + Chart.js 图表                       │
+                    └──────────────────────────────────────────┘
+
+        data/skills/hermes/           data/skills/openclaw/
+        data/skills/openclaw-builtin/  data/skills/openclaw-workspace/
+        (独立 Git 镜像，每源一份)
+
 ```
 
-**数据流三原则**：
-1. **日志是事件源头**：所有变更先写入 `skill_ops.log`（JSONL 格式）
-2. **SQLite 是查询引擎**：统计数据预聚合到 SQLite，Dashboard / CLI 查询走 SQL
-3. **文件系统是内容源**：Skill 详情（SKILL.md 正文）实时读取 `~/.hermes/skills/`，不缓存
+**数据流三原则**（更新）：
+1. **日志是事件源头**：所有变更先写入 `skill_ops.log`（JSONL 格式），每条日志带 `platform` 字段
+2. **SQLite 是查询引擎**：统计数据预聚合到 SQLite，含 `platform` 列，Dashboard / CLI 查询通过 `platform` 过滤
+3. **文件系统是内容源**：Skill 详情（SKILL.md 正文）实时读取对应源的根目录，不缓存
 
 ---
 
@@ -710,6 +741,324 @@ hss stats --top-uses 10       # 🔥 常用 Skills 排名
 - [ ] `hss track-use <name>` 手动记录正确
 - [ ] SQLite `use_count` + `daily_usage` 正确同步
 - [ ] Dashboard 使用排名数据准确
+
+---
+
+---
+
+### F18：多源配置体系（v1.0.1 新增）
+
+**核心问题**：当前只支持单一 `skills_root`（`~/.hermes/skills/`），需要同时追踪 Hermes 和 OpenClaw 共 4 个来源的 Skill。
+
+#### 配置模型
+
+```yaml
+# config.yaml v1.0.1 更新
+
+sources:
+  hermes:
+    label: "Hermes Agent"
+    skills_root: "~/.hermes/skills"
+    category_provider: filesystem   # 从 cat/ 目录结构推断
+    manifest: .bundled_manifest     # 中心化 MD5 清单
+    platform: hermes
+    compact: false                  # 有分类层级
+    watch_enabled: true
+
+  openclaw-builtin:
+    label: "OpenClaw Built-in"
+    skills_root: "~/.npm-global/lib/node_modules/openclaw/skills"
+    category_provider: fixed        # 统一归类为 "openclaw"
+    manifest: null                  # 无中心化 manifest
+    platform: openclaw
+    compact: true                   # 扁平结构
+    watch_enabled: false            # 内置技能只读，不监听
+    readonly: true                  # 标记为只读，snapshot 跳过变更检测
+
+  openclaw-installed:
+    label: "OpenClaw Installed"
+    skills_root: "~/.openclaw/skills"
+    category_provider: fixed
+    manifest: _meta.json            # ClawHub 元数据
+    platform: openclaw
+    compact: true
+    watch_enabled: true
+
+  openclaw-workspace:
+    label: "OpenClaw Workspace"
+    skills_root: "~/.openclaw/workspace/skills"
+    category_provider: fixed
+    manifest: null
+    platform: openclaw
+    compact: true
+    resolve_symlinks: true          # 处理 gstack 的 symlink
+    watch_enabled: true
+```
+
+**向后兼容**：如果 `sources` 未配置，回退到原有的单 `skills_root` 行为，platform 默认为 `"legacy"`。
+
+**字段说明**：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `label` | string | 展示名称（Dashboard/CLI 显示） |
+| `skills_root` | string | 源目录路径 |
+| `category_provider` | `filesystem`/`fixed` | 分类提供方式 |
+| `manifest` | string/null | Manifest 文件路径（相对 skills_root） |
+| `platform` | string | 平台标签（`hermes`/`openclaw`） |
+| `compact` | bool | 是否扁平结构（无 cat/ 层级） |
+| `watch_enabled` | bool | 是否启用 inotify 监听 |
+| `readonly` | bool | 是否只读（跳过 snapshot 变更检测） |
+| `resolve_symlinks` | bool | 是否解析 symlink 到真实路径 |
+
+#### 数据隔离
+
+每个源独立维护自己的镜像目录：
+
+```
+data/skills/
+├── hermes/                   # ~/.hermes/skills/ 的镜像
+├── openclaw-builtin/         # npm-global/openclaw/skills/ 镜像
+├── openclaw-installed/       # ~/.openclaw/skills/ 镜像
+└── openclaw-workspace/       # ~/.openclaw/workspace/skills/ 镜像
+```
+
+每个源独立 git 提交，commit message 含源标签。
+
+**验收标准**：
+- [ ] `sources` 配置项支持多源
+- [ ] 未配置 `sources` 时回退到单 `skills_root`
+- [ ] 每个源独立 snapshot/watch/track-use
+- [ ] 每个源独立 git 镜像目录
+- [ ] symlink 解析正确（resolve_symlinks=true 时）
+
+---
+
+### F19：OpenClaw 平台适配（v1.0.1 新增）
+
+#### 差异处理
+
+| 差异点 | Hermes 做法 | OpenClaw 做法 |
+|--------|-------------|---------------|
+| 目录结构 | `cat/skill/` 层级 | 扁平（无 cat 目录） |
+| manifest | `.bundled_manifest`（中心化） | `_meta.json`（每 skill 独立） |
+| frontmatter | `metadata.hermes.tags` | `metadata.openclaw.emoji` |
+| DESCRIPTION.md | 每分类一个 | 无 |
+| symlink | 无 | 有（gstack 子 skill） |
+
+#### OpenClaw 独有的字段解析
+
+从 `_meta.json` 提取：`ownerId`, `slug`, `version`, `publishedAt`
+从 `.clawhub/origin.json` 提取：来源追溯
+从 `metadata.openclaw` 提取：`emoji`, `requires`, `install`
+
+#### 分类映射
+
+所有 OpenClaw skill 统一归类为 `"openclaw"` 大类，通过 source 进一步区分：
+
+| source 字段 | 含义 |
+|-------------|------|
+| `builtin` | OpenClaw 内置技能 |
+| `installed` | 从 ClawHub 安装 |
+| `workspace` | 用户工作区开发 |
+
+**验收标准**：
+- [ ] OpenClaw 内置 skill 正确识别
+- [ ] OpenClaw 已安装 skill 正确识别（含 _meta.json 元数据）
+- [ ] OpenClaw workspace skill 正确识别（含 symlink 解析）
+- [ ] 分类统一显示为 `"openclaw"` | `"openclaw/builtin"` 格式
+- [ ] 重复 skill 去重（同名跨源仅统计一次）
+
+---
+
+### F20：OpenClaw Hook 使用追踪（v1.0.1 新增）
+
+**核心问题**：inotify IN_ACCESS 无法可靠检测 OpenClaw Skill 的使用，因为：
+1. OpenClaw 运行在 Node.js 进程中，大量使用文件缓存，不触发 SKILL.md 读取
+2. 内置 skill 位于 npm-global 目录，Agent 通过打包后的 JS 加载，不走文件系统
+
+**解决方案**：利用 OpenClaw 插件 Hook 系统中的 `after_tool_call` 实现精确使用追踪。
+
+#### 原理
+
+```
+OpenClaw Agent 调用 Skill 注册的工具
+       │
+       ▼
+after_tool_call 插件 Hook 触发
+       │
+       ├── toolName → 映射到所属 Skill
+       ├── 记录调用时间、toolName、runId
+       │
+       ▼
+  写入 skill_ops.log (op="use", platform="openclaw", use_source="plugin")
+       │
+       ▼
+  hss db-sync → SQLite 更新 use_count + 1
+```
+
+#### OpenClaw Plugin 实现
+
+```typescript
+// hss-skill-tracker — OpenClaw 插件
+import { definePluginEntry } from "openclaw/plugin-sdk/plugin-entry";
+import { appendFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+
+// 工具名 → Skill 名称映射表
+// OpenClaw 的工具注册命名规范：通常 skillname_toolname
+const TOOL_TO_SKILL_CACHE = new Map<string, string>();
+
+function resolveToolToSkill(toolName: string): string | null {
+  if (TOOL_TO_SKILL_CACHE.has(toolName)) {
+    return TOOL_TO_SKILL_CACHE.get(toolName)!;
+  }
+  // 尝试从 toolName 推断：defuddle_parse → defuddle
+  const parts = toolName.split("_");
+  if (parts.length >= 2) {
+    TOOL_TO_SKILL_CACHE.set(toolName, parts[0]);
+    return parts[0];
+  }
+  return null;
+}
+
+export default definePluginEntry({
+  id: "hss-skill-tracker",
+  name: "HSS Skill Usage Tracker",
+  description: "Records skill usage events to hss operations log",
+  register(api) {
+    const logPath = join(
+      process.env.HOME || "/home/hw",
+      ".hermes/logs/skill_ops.log"
+    );
+
+    api.on("after_tool_call", async (event) => {
+      const skillName = resolveToolToSkill(event.toolName);
+      if (!skillName) return;
+
+      const entry = JSON.stringify({
+        ts: new Date().toISOString(),
+        op: "use",
+        skill: skillName,
+        category: "openclaw",
+        platform: "openclaw",
+        use_source: "plugin",
+        tool_name: event.toolName,
+      }) + "\n";
+
+      await mkdir(join(logPath, ".."), { recursive: true });
+      await appendFile(logPath, entry);
+    });
+  },
+});
+```
+
+#### 局限性
+
+| 场景 | Hook 检测 | 说明 |
+|------|-----------|------|
+| Skill 注册了工具并被调用 | ✅ 精确 | `after_tool_call` 直接捕获 |
+| 纯知识型 Skill（无工具） | ❌ 无法检测 | 仅在 prompt 中贡献上下文 |
+| Agent 决策阶段引用了 Skill | ❌ 无法判定 | 没有工具调用不会触发 |
+
+**混合策略**：
+
+```
+OpenClaw use 追踪:
+  ├── 有工具的技能 → after_tool_call 插件 Hook（精确，首选）
+  └── 无工具/知识型 → inotify IN_ACCESS 兜底（近似，与 Hermes 同级）
+
+Hermes use 追踪:
+  └── inotify IN_ACCESS（保持 v1.0.0 行为不变）
+```
+
+#### 验收标准
+
+- [ ] OpenClaw 插件注册成功，`openclaw hooks list` 可见
+- [ ] 工具调用时正确写入 `skill_ops.log`（op="use", platform="openclaw"）
+- [ ] `platform` 字段正确区分 Hermes 和 OpenClaw 的来源
+- [ ] 工具名 → Skill 映射正确率 > 90%
+- [ ] inotify 兜底路径同时生效
+
+---
+
+### F21：跨平台 Dashboard 与 CLI 筛选（v1.0.1 新增）
+
+#### CLI 新增参数
+
+```bash
+hss stats --platform openclaw      # 只看 OpenClaw 平台
+hss stats --platform hermes        # 只看 Hermes 平台（等效于 v1.0.0）
+hss stats                          # 全局统计（合并双平台）
+
+hss list --platform openclaw --source builtin
+hss info defuddle --platform openclaw
+hss track-use defuddle --platform openclaw
+```
+
+#### Dashboard 新增组件
+
+| 组件 | 位置 | 内容 |
+|------|------|------|
+| 🎯 Platform 切换器 | 导航栏右侧 | `Hermes` / `OpenClaw` / `All` 下拉切换 |
+| 📦 Skills 卡片 | 对应平台统计 | 各平台 Skill 总数 |
+| 🔄 平台标记 | Skill 列表/详情 | 每个 Skill 前显示平台小标签（`H` / `O`） |
+| 趋势图 | 所有趋势图 | 按选定平台过滤数据 |
+
+#### API 新增参数
+
+```
+GET /api/stats?platform=openclaw
+GET /api/skills?platform=openclaw&sort_by=use_count
+GET /api/trends?platform=openclaw&days=30
+GET /api/usage?platform=openclaw&days=7
+GET /api/top-uses?platform=openclaw&n=10
+```
+
+`platform` 缺失时返回全局聚合（all 平台合并）。
+
+#### 前端实现
+
+```javascript
+// 平台切换器
+const platformSelector = document.getElementById('platform-selector');
+platformSelector.addEventListener('change', async () => {
+    const platform = platformSelector.value;  // "" | "hermes" | "openclaw"
+    await refreshDashboard(platform);
+});
+
+async function refreshDashboard(platform) {
+    const params = platform ? `?platform=${platform}` : '';
+    const resp = await fetch(`/api/stats${params}`);
+    // ...更新卡片、图表、事件列表
+}
+```
+
+图表曲线在切换平台时使用 `Chart.js update()` 无缝切换，不重建画布。
+
+#### 验收标准
+
+- [ ] CLI `--platform` 参数正确过滤
+- [ ] Dashboard 平台切换器工作正常
+- [ ] 各平台统计数字与独立 SQL 查询一致
+- [ ] platform=all 时总数为各平台之和
+- [ ] 前端平滑切换，无闪烁
+
+---
+
+### 版本里程碑更新（v1.0.1）
+
+| 阶段 | 内容 | 任务数 | 关键产出 |
+|------|------|--------|----------|
+| M1 | 项目骨架 + 三份设计文档 | — | ✅ v1.0.0 已完成 |
+| M2–M7 | v1.0.0 全部实现 | 40 | ✅ 92 测试通过 |
+| **M8** | **多源配置体系** | **5** | **config.py 支持 sources, 回退兼容** |
+| **M9** | **OpenClaw 平台适配** | **4** | **snapshot/diff/watcher 多源循环** |
+| **M10** | **OpenClaw Hook 插件** | **3** | **hss-skill-tracker TypeScript 插件** |
+| **M11** | **CLI + Dashboard 平台筛选** | **4** | **--platform 参数 + 前端切换器** |
+| **M12** | **集成测试 + v1.0.1 发布** | **3** | **跨平台 E2E 测试** |
+
+**v1.0.1 总计**：~19 个新任务，预计 ~325 行核心变更
 
 ---
 

@@ -1,64 +1,82 @@
 # Hermes Skill Stats — 架构设计
 
+**版本**：v1.0.1（双平台支持）
+
 ---
 
 ## 1. 总体架构
 
 ```
-                          ┌─────────────────────┐
-                          │  ~/.hermes/skills/   │  (源：Hermes Agent skill 目录)
-                          │  88 skills, ~800 文件  │
-                          └──────┬───────┬──────┘
-                                 │       │
-                    (inotify)    │       │  (手动/cron)
-                    hss watch    │       │  hss snapshot
-                         │       │       │
-                         ▼       │       ▼
-                    ┌────────────┴─────────────┐
-                    │      skill_ops.log        │  ← JSONL 操作日志
-                    │   (~/.hermes/logs/)       │      事件源头
-                    │   带轮转 + 保留策略        │
-                    └────────────┬─────────────┘
-                                 │
-                    日志消费     │ 增量同步 (hss db-sync)
-                                 ▼
-                    ┌──────────────────────────┐
-                    │      stats.db (SQLite)     │  ← 预聚合统计
-                    │   (data/stats.db)         │     查询引擎
-                    │   WAL 模式, schema 版本化   │
-                    └────────────┬─────────────┘
-                                 │
-                    查询 (SQL)   │
-                                 ▼
-                    ┌──────────────────────────┐
-                    │   hss serve (FastAPI)      │  ← Web 服务
-                    │   - REST API              │      对外接口
-                    │   - Jinja2 模板渲染        │
-                    │   - Markdown → HTML       │
-                    └────────────┬─────────────┘
-                                 │  HTTP
-                                 ▼
-                    ┌──────────────────────────┐
-                    │   浏览器 Dashboard         │  ← 前端
-                    │   - 轮询 API (定时刷新)     │
-                    │   - Chart.js 图表         │
-                    │   - highlight.js 高亮     │
-                    └──────────────────────────┘
+                    ┌──────────────────────────────────────────────┐
+                    │  多源 Skill 目录（四来源）                     │
+                    │                                              │
+                    │  ┌─ hermes:        ~/.hermes/skills/         │
+                    │  ├─ openclaw-builtin: npm-global/.../skills/ │
+                    │  ├─ openclaw-installed: ~/.openclaw/skills/  │
+                    │  └─ openclaw-workspace: ~/.openclaw/workspace/skills/ │
+                    └──────────┬───────────────────────┬──────────┘
+                               │                       │
+                    (inotify)  │              (手动)    │
+                    hss watch  │              hss snapshot
+                    (逐源独立)   │              (逐源循环)
+                         │     │                       │
+                         ▼     │                       ▼
+                    ┌──────────┴───────────────────────┴──────────┐
+                    │          skill_ops.log (JSONL)               │  ← unified event log
+                    │   ~/.hermes/logs/skill_ops.log               │     每条带 platform 字段
+                    │   带轮转 + 保留策略 + fcntl 文件锁            │
+                    └──────────────────────┬───────────────────────┘
+                                           │
+                               增量同步     │  hss db-sync
+                                           ▼
+                    ┌──────────────────────────────────────────────┐
+                    │         stats.db (SQLite) WAL 模式            │
+                    │   data/stats.db                              │
+                    │   Schema v3: 5 表 8 索引, 含 platform 列      │
+                    └──────────────────────┬───────────────────────┘
+                                           │
+                                    SQL 查询                       │
+                                           │
+                    ┌──────────────────────┴───────────────────────┐
+                    │      hss serve (FastAPI)                      │
+                    │      - REST API 支持 ?platform= 过滤           │
+                    │      - Jinja2 模板渲染                        │
+                    │      - Markdown → HTML + 代码高亮              │
+                    └──────────────────────┬───────────────────────┘
+                                           │ HTTP
+                                           ▼
+                    ┌──────────────────────────────────────────────┐
+                    │     浏览器 Dashboard (平台切换器)              │
+                    │     原生 JS + Chart.js + highlight.js        │
+                    │     All | Hermes | OpenClaw 三档切换          │
+                    └──────────────────────────────────────────────┘
 
-        ┌──────────────────────────────┐
-        │  Git 仓库 (data/skills/)     │  ← 文件版本历史（辅助）
-        │  每次 snapshot 生成 commit    │
-        └──────────────────────────────┘
+        data/skills/hermes/           (Hermes 源镜像)
+        data/skills/openclaw-builtin/ (OpenClaw 内置镜像，只读)
+        data/skills/openclaw-installed/ (OpenClaw 已安装镜像)
+        data/skills/openclaw-workspace/ (OpenClaw 工作区镜像)
+        (每个源独立 git 追踪)
 ```
 
-**四层数据架构**：
+**四层数据架构**（v1.0.1 更新）：
 
 | 层级 | 存储 | 用途 | 读写 |
 |------|------|------|------|
-| L1 源 | `~/.hermes/skills/` | Skill 原始文件 | 只读 |
-| L2 日志 | `skill_ops.log` | 事件记录（不可变） | 只追加 |
-| L3 统计 | `stats.db` (SQLite) | 预聚合查询 | 读写（日志同步） |
-| L4 快照 | `data/skills/` (Git) | 文件版本历史 | 写入（snapshot） |
+| L1 源 | 多源 Skill 目录（4 个） | Skill 原始文件 | 只读 |
+| L2 日志 | `skill_ops.log` | 事件记录（不可变，含 platform） | 只追加 |
+| L3 统计 | `stats.db` (SQLite) | 预聚合查询（含 platform 列） | 读写（日志同步） |
+| L4 快照 | `data/skills/<source_key>/` (Git) | 文件版本历史（每源独立） | 写入（snapshot） |
+
+**外部集成**：
+
+```
+OpenClaw Agent ──after_tool_call──▶ hss-skill-tracker Plugin
+       │                                │
+       │ (工具调用)                      │ 写入
+       ▼                                ▼
+  skill_ops.log ◀──────────────────────┘ (op="use", platform="openclaw")
+  (统一日志)
+```
 
 ---
 
@@ -72,38 +90,49 @@ hermes-skill-stats/
 ├── README.md
 ├── FEASIBILITY.md
 ├── REQUIREMENTS.md
-├── DESIGN.md                    ← 本文件
+├── DESIGN.md                    ← 本文件（v1.0.1: 多源架构）
 ├── pyproject.toml
-├── config.yaml                  # 默认配置文件（可由用户覆盖）
+├── config.yaml                  # 默认配置文件（含 sources 多源配置）
 ├── hss_config.example.yaml      # 配置示例模板
 │
 ├── src/
 │   ├── __init__.py
-│   ├── cli.py                   # 命令路由 (argparse)
-│   ├── config.py                # 配置加载与验证
-│   ├── log.py                   # 操作日志 (JSONL 读写 + 轮转 + 保留)
-│   ├── db.py                    # SQLite 管理 (schema, 同步, 查询)
-│   ├── snapshot.py              # 快照引擎 (diff + 日志写入 + git)
-│   ├── diff.py                  # 树级哈希 diff
-│   ├── stats.py                 # 统计查询 (CLI 使用)
-│   ├── info.py                  # Skill 详情 (CLI 使用)
+│   ├── cli.py                   # 命令路由（+ --platform 参数）
+│   ├── config.py                # 配置加载（+ sources 多源模式）
+│   ├── log.py                   # 操作日志（+ platform 字段）
+│   ├── db.py                    # SQLite（Schema v3: + platform 列）
+│   ├── snapshot.py              # 快照引擎（循环多源）
+│   ├── diff.py                  # 树级哈希 diff（不变）
+│   ├── stats.py                 # 统计查询（+ platform 过滤）
+│   ├── info.py                  # Skill 详情（多源路由）
 │   ├── server.py                # FastAPI 应用入口
-│   ├── api.py                   # API 路由定义
-│   └── watcher.py               # 文件监听 (inotify/watchdog)
+│   ├── api.py                   # API 路由（+ ?platform= 过滤）
+│   └── watcher.py               # 文件监听（多目录独立 observer）
 │
 ├── templates/
-│   ├── base.html                # 基础布局 (导航栏、CSS 变量、JS 工具)
-│   ├── dashboard.html           # 仪表板首页
-│   ├── skills.html              # Skill 分类列表
-│   └── skill_detail.html        # Skill 详情页
+│   ├── base.html                # 基础布局（+ 平台切换器）
+│   ├── dashboard.html           # 仪表板首页（+ 平台筛选逻辑）
+│   ├── skills.html              # Skill 分类列表（+ 平台列）
+│   └── skill_detail.html        # Skill 详情页（+ 平台标签）
 │
 ├── static/
-│   └── app.css                  # 全局样式
+│   └── app.css                  # 全局样式（+ 平台标签色）
+│
+├── plugins/
+│   └── hss-skill-tracker/       # 🔥 v1.0.1: OpenClaw 插件
+│       ├── SKILL.md
+│       ├── package.json
+│       ├── tsconfig.json
+│       └── handler.ts           # after_tool_call → 写日志
 │
 ├── data/                        # ⚠️ Git 追踪
-│   ├── skills/                  # 技能文件镜像
+│   ├── skills/
+│   │   ├── hermes/              # Hermes 源镜像
+│   │   ├── openclaw-builtin/    # OpenClaw 内置镜像（只读）
+│   │   ├── openclaw-installed/  # OpenClaw 已安装镜像
+│   │   └── openclaw-workspace/   # OpenClaw 工作区镜像
 │   ├── stats.db                 # SQLite 数据库
-│   └── skills_manifest.json
+│   └── stats-v3.db              # 🔥 Schema v3 数据库
 │
 ├── tests/
 │   ├── __init__.py
@@ -112,9 +141,18 @@ hermes-skill-stats/
 │   ├── test_snapshot.py
 │   ├── test_diff.py
 │   ├── test_api.py
+│   │   # 🔥 v1.0.1 新增测试
+│   ├── test_multi_source.py     # 多源配置 + 平台过滤
 │   └── fixtures/
 │       ├── source/              # 模拟 ~/.hermes/skills/ 结构
-│       └── bundled_manifest.txt
+│       ├── bundled_manifest.txt
+│       ├── openclaw_source/     # 🔥 模拟 OpenClaw skill 结构
+│       │   └── openclaw-builtin/
+│       │       ├── weather/
+│       │       │   └── SKILL.md
+│       │       └── taskflow/
+│       │           └── SKILL.md
+│       └── openclaw_meta.json   # 🔥 模拟 _meta.json
 │
 └── scripts/
     └── install.sh
@@ -122,9 +160,9 @@ hermes-skill-stats/
 
 ---
 
-### 2.2 `src/config.py` — 配置管理
+### 2.2 `src/config.py` — 配置管理（v1.0.1 更新）
 
-**职责**：加载 YAML 配置，验证，提供默认值。
+**职责**：加载 YAML 配置，验证，提供默认值。支持单源向后兼容和多源模式。
 
 ```python
 from dataclasses import dataclass, field
@@ -149,12 +187,55 @@ class ServerConfig:
     port: int = 8742
 
 @dataclass
+class SkillSourceConfig:
+    """单个 Skill 来源配置。"""
+    label: str = ""
+    skills_root: str = ""
+    category_provider: str = "filesystem"   # "filesystem" | "fixed"
+    manifest: str | None = None
+    platform: str = "hermes"
+    compact: bool = False                    # 扁平结构
+    watch_enabled: bool = True
+    readonly: bool = False
+    resolve_symlinks: bool = False
+
+@dataclass
 class AppConfig:
     log: LogConfig = field(default_factory=LogConfig)
     polling: PollingConfig = field(default_factory=PollingConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
-    skills_root: str = "~/.hermes/skills"
+    skills_root: str | None = None           # 向后兼容：单源模式
+    sources: dict[str, SkillSourceConfig] | None = None  # 多源模式
     data_dir: str = "data"
+
+    @property
+    def active_platforms(self) -> list[str]:
+        """返回所有启用的平台列表。"""
+        if self.sources:
+            return list(dict.fromkeys(
+                s.platform for s in self.sources.values()
+            ))
+        return ["legacy"]
+
+    def get_source_keys(self) -> list[str]:
+        """返回所有源的 key 列表。"""
+        if self.sources:
+            return list(self.sources.keys())
+        # 向后兼容：用单 skills_root 构造一个源
+        return ["default"]
+
+    def get_source(self, key: str) -> SkillSourceConfig | None:
+        """获取指定源的配置。"""
+        if self.sources and key in self.sources:
+            return self.sources[key]
+        if key == "default" and self.skills_root:
+            return SkillSourceConfig(
+                label="Default",
+                skills_root=self.skills_root,
+                platform="legacy",
+            )
+        return None
+
 
 def load_config(path: str = "config.yaml") -> AppConfig:
     """
@@ -162,6 +243,9 @@ def load_config(path: str = "config.yaml") -> AppConfig:
       1. 项目 config.yaml
       2. ~/.hermes/hss_config.yaml (用户覆盖)
       3. 代码默认值
+
+    多源模式：config.yaml 中定义 sources 字典
+    向后兼容：config.yaml 中使用 skills_root（单源），自动转为 legacy 平台
     """
     cfg = AppConfig()
     # 1. 项目默认
@@ -171,10 +255,24 @@ def load_config(path: str = "config.yaml") -> AppConfig:
     user_path = Path("~/.hermes/hss_config.yaml").expanduser()
     if user_path.exists():
         _merge(cfg, yaml.safe_load(user_path.read_text()))
+    # 3. 缺乏 sources 但有 skills_root = 向后兼容
+    if cfg.sources is None and cfg.skills_root:
+        cfg.sources = {
+            "default": SkillSourceConfig(
+                label="Legacy",
+                skills_root=cfg.skills_root,
+                platform="legacy",
+            )
+        }
     return cfg
 ```
 
 **配置合并规则**：深度合并，用户配置覆盖项目默认，未设置的保持默认。
+
+**向后兼容保证**：
+- 已有 `config.yaml`（仅有 `skills_root`）→ 自动升级为单源模式
+- 新 `config.yaml`（含 `sources`）→ 多源模式
+- 两种模式切换不需要迁移数据
 
 ---
 
@@ -182,7 +280,7 @@ def load_config(path: str = "config.yaml") -> AppConfig:
 
 **职责**：JSONL 日志的写入、轮转、保留、读取。
 
-#### 2.3.1 日志格式
+#### 2.3.1 日志格式（v1.0.1 更新：+ platform 字段）
 
 每行一条 JSON，字段定义见 REQUIREMENTS.md §F12。
 
@@ -208,6 +306,9 @@ class LogEntry:
     skill: str
     category: str
 
+    # 🔥 v1.0.1: 平台标识
+    platform: str | None = None  # "hermes" | "openclaw" | "legacy"
+
     # create / init 专用
     source: str | None = None
     files: int | None = None
@@ -221,12 +322,12 @@ class LogEntry:
     old_name: str | None = None
 
     # use 专用 🔥
-    use_source: str | None = None  # "watch" (自动) | "manual" (手动 hss track-use)
+    use_source: str | None = None  # "watch" (自动) | "manual" (手动 hss track-use) | "plugin" (OpenClaw Hook)
 
     def to_json(self) -> str:
         """序列化为一行 JSON，不含换行符。"""
         d = {"ts": self.ts, "op": self.op, "skill": self.skill, "category": self.category}
-        for f in ["source", "files", "size_bytes", "changed_files",
+        for f in ["platform", "source", "files", "size_bytes", "changed_files",
                    "diff_bytes", "old_name", "use_source"]:
             v = getattr(self, f)
             if v is not None:
@@ -357,15 +458,17 @@ class OpsLog:
 
 **职责**：Schema 管理、增量同步（从日志 → SQLite）、查询。
 
-#### 2.4.1 Schema
+#### 2.4.1 Schema（v1.0.1 更新：Schema v3 + platform）
 
 ```sql
--- Schema version: 2  (v2: added use tracking)
+-- Schema version: 3  (v3: added platform column + multi-source support)
 
 CREATE TABLE IF NOT EXISTS skills (
-    name         TEXT PRIMARY KEY,
+    name         TEXT,            -- 🔥 v3: 不再 PRIMARY KEY (同源同名冲突)
+    platform     TEXT NOT NULL,   -- 🔥 v3: "hermes" | "openclaw" | "legacy"
+    source_key   TEXT NOT NULL,   -- 🔥 v3: 源标识（如 "hermes", "openclaw-builtin"）
     category     TEXT NOT NULL,
-    source       TEXT NOT NULL,
+    source       TEXT NOT NULL,   -- bundled | bundled(modified) | user-created | builtin | installed | workspace
     description  TEXT,
     version      TEXT,
     author       TEXT,
@@ -378,26 +481,30 @@ CREATE TABLE IF NOT EXISTS skills (
     create_count INTEGER DEFAULT 0,
     update_count INTEGER DEFAULT 0,
     delete_count INTEGER DEFAULT 0,
-    use_count    INTEGER DEFAULT 0,  -- 🔥 v2: 使用次数（文件读取级）
-    last_used    TEXT,               -- 🔥 v2: 最后使用时间
-    is_active    INTEGER DEFAULT 1
+    use_count    INTEGER DEFAULT 0,
+    last_used    TEXT,
+    is_active    INTEGER DEFAULT 1,
+    PRIMARY KEY (name, platform, source_key)  -- 🔥 v3: 复合主键
 );
 
 CREATE TABLE IF NOT EXISTS daily_stats (
-    date       TEXT,              -- YYYY-MM-DD
-    skill_name TEXT,
-    creates    INTEGER DEFAULT 0,
-    updates    INTEGER DEFAULT 0,
-    deletes    INTEGER DEFAULT 0,
-    PRIMARY KEY (date, skill_name)
+    date        TEXT,
+    skill_name  TEXT,
+    platform    TEXT NOT NULL DEFAULT 'legacy',  -- 🔥 v3
+    source_key  TEXT NOT NULL DEFAULT '',        -- 🔥 v3
+    creates     INTEGER DEFAULT 0,
+    updates     INTEGER DEFAULT 0,
+    deletes     INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name, platform, source_key)
 );
 
--- 🔥 v2: 每日使用统计
 CREATE TABLE IF NOT EXISTS daily_usage (
-    date       TEXT,
-    skill_name TEXT,
-    uses       INTEGER DEFAULT 0,
-    PRIMARY KEY (date, skill_name)
+    date        TEXT,
+    skill_name  TEXT,
+    platform    TEXT NOT NULL DEFAULT 'legacy',  -- 🔥 v3
+    source_key  TEXT NOT NULL DEFAULT '',        -- 🔥 v3
+    uses        INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name, platform, source_key)
 );
 
 CREATE TABLE IF NOT EXISTS _sync_cursor (
@@ -407,13 +514,21 @@ CREATE TABLE IF NOT EXISTS _sync_cursor (
     last_ts     TEXT
 );
 
+-- 🔥 v3: 新索引
+CREATE INDEX IF NOT EXISTS idx_skills_platform ON skills(platform);
+CREATE INDEX IF NOT EXISTS idx_skills_source_key ON skills(source_key);
 CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
 CREATE INDEX IF NOT EXISTS idx_skills_source ON skills(source);
 CREATE INDEX IF NOT EXISTS idx_skills_update_count ON skills(update_count DESC);
-CREATE INDEX IF NOT EXISTS idx_skills_use_count ON skills(use_count DESC);      -- 🔥 v2
+CREATE INDEX IF NOT EXISTS idx_skills_use_count ON skills(use_count DESC);
 CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_stats(date);
-CREATE INDEX IF NOT EXISTS idx_daily_usage_date ON daily_usage(date);           -- 🔥 v2
+CREATE INDEX IF NOT EXISTS idx_daily_usage_date ON daily_usage(date);
 ```
+
+**Schema 迁移策略**：
+- `_sync_cursor` 表不变，日志格式追加平台字段即可
+- 现有 `data/stats.db` 为 Schema v2，v1.0.1 升级脚本检测版本号，执行 `ALTER TABLE` 追加列
+- 全新安装直接使用 Schema v3
 
 #### 2.4.2 核心 API
 
@@ -641,52 +756,82 @@ def group_by_skill(
 
 ---
 
-### 2.6 `src/snapshot.py` — 快照引擎
+### 2.6 `src/snapshot.py` — 快照引擎（v1.0.1：循环多源）
 
 ```python
-def snapshot(init: bool = False) -> SnapshotResult:
+def snapshot(source_key: str | None = None, init: bool = False) -> dict[str, SnapshotResult]:
     """
-    执行一次快照。
-    1. 扫描源目录计算哈希
-    2. 与基线对比
-    3. 写入操作日志（每个变更 skill 一条）
+    执行一次或多次快照。
+    - 不指定 source_key：循环所有源
+    - 指定 source_key：只对特定源执行
+
+    每个源独立执行 6 步流程：
+    1. 扫描该源目录计算哈希
+    2. 与该源对应的基线对比（data/skills/<source_key>/）
+    3. 写入操作日志（含 platform 和 source_key 字段）
     4. 同步 SQLite
-    5. 拷贝文件到 data/skills/
+    5. 拷贝文件到 data/skills/<source_key>/
     6. Git commit
     """
-    # 1. 哈希计算
-    source_hash = tree_hash(Path(skills_root))
-    baseline_hash = tree_hash(Path("data/skills")) if not init else {}
+    config = load_config()
+    results = {}
 
-    # 2. Diff
-    added, modified, deleted = diff_trees(source_hash, baseline_hash)
-    changes = group_by_skill(added, modified, deleted)
+    if source_key:
+        sources = {source_key: config.get_source(source_key)}
+    else:
+        sources = {k: config.get_source(k) for k in config.get_source_keys()}
 
-    if not changes:
-        return SnapshotResult(empty=True)
+    for key, src_cfg in sources.items():
+        if not src_cfg:
+            continue
+        if src_cfg.readonly:
+            results[key] = SnapshotResult(skipped=True, reason="readonly")
+            continue
 
-    # 3. 写入操作日志
-    entries = []
-    for skill_name, change in changes.items():
-        entry = _build_log_entry(skill_name, change)
-        entries.append(entry)
-    ops_log.write_batch(entries)
+        skills_root = Path(src_cfg.skills_root).expanduser()
+        baseline_dir = Path(config.data_dir) / "skills" / key
+        baseline_dir.mkdir(parents=True, exist_ok=True)
 
-    # 4. 同步 SQLite
-    stats_db.sync_from_log(ops_log)
+        # 1. 哈希计算
+        source_hash = tree_hash(skills_root)
+        baseline_hash = tree_hash(baseline_dir) if not init else {}
 
-    # 5. 同步文件
-    _sync_files(source_root=skills_root, target_root=Path("data/skills"),
-                added=added, modified=modified, deleted=deleted)
+        # 2. Diff
+        added, modified, deleted = diff_trees(source_hash, baseline_hash)
+        changes = group_by_skill(added, modified, deleted)
 
-    # 6. Git commit
-    message = _build_commit_message(changes)
-    git_commit(message)
+        if not changes:
+            results[key] = SnapshotResult(empty=True)
+            continue
 
-    return SnapshotResult(changes=changes, entries=len(entries))
+        # 3. 写入操作日志（带 platform 和 source_key）
+        entries = []
+        for skill_name, change in changes.items():
+            entry = _build_log_entry(skill_name, change,
+                                     platform=src_cfg.platform,
+                                     source_key=key)
+            entries.append(entry)
+        ops_log.write_batch(entries)
+
+        # 4. 同步 SQLite
+        stats_db.sync_from_log(ops_log)
+
+        # 5. 同步文件到独立镜像目录
+        _sync_files(source_root=skills_root,
+                    target_root=baseline_dir,
+                    added=added, modified=modified, deleted=deleted)
+
+        # 6. Git commit（带源标签）
+        message = _build_commit_message(changes, source_key=key, label=src_cfg.label)
+        git_commit(message, subdir=f"skills/{key}")
+
+        results[key] = SnapshotResult(changes=changes, entries=len(entries))
+
+    return results
+```
 ```
 
-**`hss watch` 的防抖机制**：
+**`hss watch` 的防抖机制（v1.0.1：多目录监听）**：
 
 ```python
 # src/watcher.py
@@ -699,23 +844,23 @@ class DebouncedHandler(FileSystemEventHandler):
     MODIFY_DEBOUNCE_MS = 500
     ACCESS_DEBOUNCE_MS = 1_000   # 🔥 1 秒防抖：合并同一 I/O 操作的重复事件
 
-    def __init__(self, snapshot_callback, use_callback):
+    def __init__(self, snapshot_callback, use_callback, platform: str):
         self._snapshot = snapshot_callback
         self._use = use_callback
+        self._platform = platform                   # 🔥 区分是哪个平台的事件
         self._modify_timer: threading.Timer | None = None
         self._modify_pending: set = set()
         self._access_timer: threading.Timer | None = None
         self._access_pending: set = set()
-        self._access_last: dict[str, float] = {}  # 🔥 path → last logged timestamp (1s noise gate)
+        self._access_last: dict[str, float] = {}
 
     def on_any_event(self, event):
         path = event.src_path
         if not path.endswith("SKILL.md"):
-            return  # 只关心 SKILL.md
+            return
 
         if event.event_type in ("IN_MODIFY", "IN_CLOSE_WRITE", "IN_CREATE",
                                  "IN_DELETE", "IN_MOVED_FROM", "IN_MOVED_TO"):
-            # 变更事件 → 防抖后调 snapshot
             self._modify_pending.add(path)
             if self._modify_timer:
                 self._modify_timer.cancel()
@@ -725,16 +870,16 @@ class DebouncedHandler(FileSystemEventHandler):
             self._modify_timer.start()
 
         elif event.event_type == "IN_ACCESS":
-            # 🔥 使用事件 → 1 秒防抖（消除 I/O 噪音，不做语义去重）
             now = time.time()
             last = self._access_last.get(path, 0)
             if now - last >= self.ACCESS_DEBOUNCE_MS / 1000:
                 self._access_last[path] = now
                 skill_name = self._extract_skill_name(path)
-                self._use(skill_name)
+                # 🔥 带 platform 回调
+                self._use(skill_name, self._platform)
 
     def _fire_modify(self):
-        self._snapshot(self._modify_pending)
+        self._snapshot(self._modify_pending, self._platform)
         self._modify_pending.clear()
 
     @staticmethod
@@ -743,38 +888,119 @@ class DebouncedHandler(FileSystemEventHandler):
         return Path(skill_path).parent.name
 
 
-def watch(skills_root: str, ops_log: OpsLog):
-    def on_use(skill_name: str):
-        """记录一次使用事件到日志。"""
-        # 从 skills_root 查找 category
-        category = _find_category(Path(skills_root), skill_name)
-        entry = LogEntry(
-            ts=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") +
-               f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z",
-            op=OpType.USE,
-            skill=skill_name,
-            category=category or "unknown",
-            use_source="watch"
+def watch(sources: dict[str, SkillSourceConfig], ops_log: OpsLog):
+    """
+    为每个启用了 watch_enabled 的源启动独立的 Observer。
+    每个 observer 使用自己的 handler，平台标签由 config 注入。
+    """
+    observers = []
+    for source_key, source_cfg in sources.items():
+        if not source_cfg.watch_enabled or source_cfg.readonly:
+            continue
+
+        def on_use(skill_name: str, platform: str):
+            # 从 skills_root 查找 category
+            category = _find_category(Path(source_cfg.skills_root), skill_name)
+            entry = LogEntry(
+                ts=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") +
+                   f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z",
+                op=OpType.USE,
+                skill=skill_name,
+                category=category or source_cfg.platform,  # 扁平结构用平台名
+                platform=source_cfg.platform,
+                use_source="watch"
+            )
+            ops_log.write(entry)
+
+        def on_change(_paths: set, _platform: str):
+            # 对指定源执行 snapshot
+            snapshot(source_key=source_key)
+
+        handler = DebouncedHandler(
+            snapshot_callback=on_change,
+            use_callback=on_use,
+            platform=source_cfg.platform,
         )
-        ops_log.write(entry)
+        observer = Observer()
+        observer.schedule(handler, str(Path(source_cfg.skills_root).expanduser()), recursive=True)
+        observer.start()
+        observers.append((source_key, observer))
+        print(f"  👁️  Watching {source_cfg.label}: {source_cfg.skills_root}")
 
-    def on_change(_):
-        snapshot(init=False)
-
-    handler = DebouncedHandler(
-        snapshot_callback=on_change,
-        use_callback=on_use
-    )
-    observer = Observer()
-    observer.schedule(handler, skills_root, recursive=True)
-    observer.start()
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        observer.stop()
-        observer.join()
+        for src_key, obs in observers:
+            obs.stop()
+        for src_key, obs in observers:
+            obs.join()
 ```
+
+---
+
+### 2.6b OpenClaw Plugin：hss-skill-tracker（v1.0.1 新增）
+
+**位置**：`plugins/hss-skill-tracker/`
+
+**目的**：通过 OpenClaw 插件 Hook `after_tool_call` 实现精确的 Skill 使用追踪。
+
+#### 插件结构
+
+```
+plugins/hss-skill-tracker/
+├── SKILL.md                  # 插件描述
+├── package.json              # npm 包声明 + openclaw.hooks
+├── tsconfig.json             # TypeScript 配置
+├── handler.ts                # after_tool_call 实现
+└── README.md                 # 安装说明
+```
+
+#### 安装方式
+
+```bash
+# 链接到 OpenClaw 的 extraDirs
+openclaw plugins install -l /path/to/plugins/hss-skill-tracker
+
+# 或启用后手动复制
+openclaw plugins install /path/to/plugins/hss-skill-tracker
+```
+
+#### 数据流
+
+```
+OpenClaw Agent
+  │ 调用 defuddle parse (工具)
+  ▼
+hss-skill-tracker.after_tool_call
+  │
+  ├─ toolName = "defuddle_parse"
+  ├─ resolveToolToSkill("defuddle_parse") → "defuddle"
+  ├─ _writeLog({op:"use", skill:"defuddle", platform:"openclaw", use_source:"plugin"})
+  │
+  ▼
+skill_ops.log (JSONL)
+  │
+  ▼
+hss db-sync → stats.db.use_count += 1
+```
+
+#### 工具名 → Skill 映射策略
+
+```typescript
+// 命名规范推断
+function resolveToolToSkill(toolName: string): string | null {
+  // 1. 前缀匹配：toolName.startsWith(skillName + "_")
+  const parts = toolName.split("_");
+  if (parts.length >= 2) return parts[0];
+
+  // 2. 精确匹配：维护已知映射表
+  // 3. 后缀匹配：某些工具以 skill 名结尾
+  return null;
+}
+```
+
+错误映射会通过 `use_source="plugin"` 标记，Dashboard 可区分精度。
 
 ---
 
@@ -814,29 +1040,31 @@ from src.api import pages_router
 app.include_router(pages_router)
 ```
 
-#### 2.7.2 API 路由设计
+#### 2.7.2 API 路由设计（v1.0.1：+ ?platform= 过滤）
 
 ```python
 # src/api.py
 router = APIRouter()
 
 @router.get("/stats")
-def get_stats(request: Request, since: str | None = None):
-    """全局统计摘要。"""
+def get_stats(request: Request, platform: str | None = None):
+    """全局统计摘要。支持 ?platform= 过滤。"""
     db: StatsDB = request.state.db
-    return {"ok": True, "data": db.global_stats()}
+    return {"ok": True, "data": db.global_stats(platform=platform)}
 
 @router.get("/skills")
 def list_skills(
     request: Request,
+    platform: str | None = None,
     category: str | None = None,
     source: str | None = None,
     sort_by: str = "name",
     search: str | None = None,
 ):
-    """Skill 列表。"""
+    """Skill 列表。支持 ?platform= 过滤。"""
     db: StatsDB = request.state.db
-    skills = db.skill_list(category, source, sort_by)
+    skills = db.skill_list(platform=platform, category=category,
+                           source=source, sort_by=sort_by)
     if search:
         skills = [s for s in skills
                   if search.lower() in s["name"].lower()
@@ -844,22 +1072,24 @@ def list_skills(
     return {"ok": True, "data": skills}
 
 @router.get("/skills/{name}")
-def skill_detail(request: Request, name: str):
+def skill_detail(request: Request, name: str, platform: str | None = None):
     """Skill 详情（统计 + 文件列表 + 文档内容）。"""
     db: StatsDB = request.state.db
     config = request.state.config
-    stat = db.skill_detail(name)
+    stat = db.skill_detail(name, platform=platform)
     if not stat:
         raise HTTPException(404, f"Skill '{name}' not found")
 
-    # 实时读取文件系统
-    skill_path = _find_skill_path(config.skills_root, name)
-    if skill_path:
-        frontmatter, body = parse_skill_md(skill_path / "SKILL.md")
-        html_content = markdown_to_html(body)
-        files = list_files(skill_path)
-    else:
-        frontmatter, html_content, files = {}, "", []
+    # 多源中查找文件路径
+    skills_root = _find_skill_root(config, name, platform=platform)
+    if skills_root:
+        skill_path = _find_skill_path(skills_root, name)
+        if skill_path:
+            frontmatter, body = parse_skill_md(skill_path / "SKILL.md")
+            html_content = markdown_to_html(body)
+            files = list_files(skill_path)
+        else:
+            frontmatter, html_content, files = {}, "", []
 
     return {
         "ok": True,
@@ -868,38 +1098,57 @@ def skill_detail(request: Request, name: str):
             "html_content": html_content,
             "files": files,
             "frontmatter": frontmatter,
+            "platform": platform or "all",
         }
     }
 
 @router.get("/trends")
-def trends(request: Request, days: int = 30, interval: int = 0):
-    """变更趋势。interval=0 按天(SQLite)；>0 从日志按 N 分钟分桶。"""
+def trends(request: Request, days: int = 30, interval: int = 0,
+           platform: str | None = None):
+    """变更趋势。支持 ?platform= 过滤。"""
     if interval > 0 and interval < 1440:
         ops_log: OpsLog = request.state.ops_log
         return {"ok": True, "data": _bucket_from_log(ops_log, days, interval)}
     db: StatsDB = request.state.db
-    return {"ok": True, "data": db.trends(days)}
+    return {"ok": True, "data": db.trends(days, platform=platform)}
 
 @router.get("/usage")
-def usage_trends(request: Request, days: int = 30, interval: int = 0):
-    """🔥 使用趋势。interval=0 按天(SQLite)；>0 从日志按 N 分钟分桶。"""
+def usage_trends(request: Request, days: int = 30, interval: int = 0,
+                 platform: str | None = None):
+    """使用趋势。支持 ?platform= 过滤。"""
     if interval > 0 and interval < 1440:
         ops_log: OpsLog = request.state.ops_log
         return {"ok": True, "data": _bucket_from_log(ops_log, days, interval, use_only=True)}
     db: StatsDB = request.state.db
-    return {"ok": True, "data": db.usage_trends(days)}
+    return {"ok": True, "data": db.usage_trends(days, platform=platform)}
 
 @router.get("/top-uses")
-def top_uses(request: Request, n: int = 10):
-    """🔥 常用 Skills Top N。"""
+def top_uses(request: Request, n: int = 10, platform: str | None = None):
+    """常用 Skills Top N。支持 ?platform= 过滤。"""
     db: StatsDB = request.state.db
-    return {"ok": True, "data": db.top_used_skills(n)}
+    return {"ok": True, "data": db.top_used_skills(n, platform=platform)}
 
 @router.get("/events")
-def events(request: Request, since: str | None = None, limit: int = 20):
-    """最近的操作事件（含 use 事件）。"""
+def events(request: Request, since: str | None = None, limit: int = 20,
+           platform: str | None = None):
+    """最近的操作事件。支持 ?platform= 过滤（日志 grep）。"""
     ops_log: OpsLog = request.state.ops_log
-    return {"ok": True, "data": ops_log.tail(limit, since)}
+    entries = ops_log.tail(limit, since)
+    if platform:
+        entries = [e for e in entries if e.get("platform") == platform]
+    return {"ok": True, "data": entries}
+
+@router.get("/platforms")
+def list_platforms(request: Request):
+    """🔥 v1.0.1: 返回可用的平台列表（前端的 platform selector 数据源）。"""
+    return {
+        "ok": True,
+        "data": [
+            {"key": "", "label": "All Platforms"},
+            {"key": "hermes", "label": "Hermes Agent"},
+            {"key": "openclaw", "label": "OpenClaw"},
+        ]
+    }
 
 @router.get("/config")
 def get_config(request: Request):
@@ -910,6 +1159,7 @@ def get_config(request: Request):
         "data": {
             "polling_interval": cfg.polling.interval_seconds,
             "auto_refresh": cfg.polling.dashboard_auto_refresh,
+            "platforms": [p for p in cfg.active_platforms],  # 🔥 v1.0.1
         }
     }
 ```
@@ -1215,7 +1465,7 @@ body {
 
 ## 4. 配置文件规范
 
-### `config.yaml`（项目默认）
+### `config.yaml`（项目默认，v1.0.1）
 
 ```yaml
 # Hermes Skill Stats — 配置文件
@@ -1238,27 +1488,67 @@ server:
   host: "127.0.0.1"
   port: 8742
 
-# 路径配置
-skills_root: "~/.hermes/skills"   # Hermes skills 目录
+# ── 多源配置（v1.0.1） ─────────────────────────────
+# 未配置 sources 时回退到 skills_root 单源模式
+sources:
+  hermes:
+    label: "Hermes Agent"
+    skills_root: "~/.hermes/skills"
+    category_provider: filesystem
+    manifest: .bundled_manifest
+    platform: hermes
+    compact: false
+    watch_enabled: true
+
+  openclaw-builtin:
+    label: "OpenClaw Built-in"
+    skills_root: "~/.npm-global/lib/node_modules/openclaw/skills"
+    category_provider: fixed
+    manifest: null
+    platform: openclaw
+    compact: true
+    watch_enabled: false
+    readonly: true
+
+  openclaw-installed:
+    label: "OpenClaw Installed"
+    skills_root: "~/.openclaw/skills"
+    category_provider: fixed
+    manifest: _meta.json
+    platform: openclaw
+    compact: true
+    watch_enabled: true
+
+  openclaw-workspace:
+    label: "OpenClaw Workspace"
+    skills_root: "~/.openclaw/workspace/skills"
+    category_provider: fixed
+    manifest: null
+    platform: openclaw
+    compact: true
+    resolve_symlinks: true
+    watch_enabled: true
+
 data_dir: "data"                  # 项目数据目录（相对路径）
 ```
 
 ---
 
-## 5. CLI 命令一览
+## 5. CLI 命令一览（v1.0.1：+ --platform 参数）
 
 | 命令 | 说明 |
 |------|------|
-| `hss snapshot --init` | 初始基线：扫描 skills → 写日志 → SQLite → git commit |
-| `hss snapshot` | 增量快照：diff → 写日志 → SQLite → git commit |
-| `hss watch` | 实时监听 skills 目录变更，自动 snapshot |
+| `hss snapshot --init [--source KEY]` | 🔥 初始基线：指定源或全部 |
+| `hss snapshot [--source KEY]` | 🔥 增量快照：指定源或全部 |
+| `hss watch` | 实时监听所有启用了 watch 的源 |
 | `hss db-sync` | 手动将日志增量同步到 SQLite |
 | `hss db-rebuild` | 从日志全量重建 SQLite |
-| `hss stats [--top N] [--category X] [--since Y]` | 统计概览 |
-| `hss info <skill-name>` | Skill 详情（CLI） |
-| `hss list [--category X] [--source X] [--sort-by X]` | Skill 列表（CLI） |
-| `hss log [--tail N] [--since Y]` | 查看操作日志 |
+| `hss stats [--top N] [--top-uses N] [--platform P] [--category X]` | 🔥 统计概览，支持平台筛选 |
+| `hss info <skill-name> [--platform P]` | 🔥 Skill 详情，指定平台 |
+| `hss list [--platform P] [--category X] [--source X] [--sort-by X]` | 🔥 Skill 列表，支持平台筛选 |
+| `hss log [--tail N] [--since Y] [--platform P]` | 🔥 查看操作日志，支持平台筛选 |
 | `hss log --cleanup` | 清理过期日志（按 retention_days） |
+| `hss track-use <name> [--platform P]` | 🔥 手动记录使用，指定平台 |
 | `hss serve [--port P] [--host H]` | 启动 Web Dashboard |
 | `hss config` | 显示当前生效配置 |
 | `hss config --path` | 显示配置文件路径 |
@@ -1337,6 +1627,8 @@ data_dir: "data"                  # 项目数据目录（相对路径）
 
 ## 8. 里程碑与模块依赖
 
+### v1.0.0（已完成）
+
 ```
 M2: log.py ──┬──▶ M3: snapshot.py + diff.py
 M2: config.py┘         │
@@ -1348,4 +1640,24 @@ M2: db.py ────────▶ M4: stats.py + info.py + cli.py
                            │
                            ▼
                     M6: templates/ + static/ + watcher.py → v1.0.0
+```
+
+### v1.0.1（计划中）
+
+```
+M8: config.py (多源) ──┬──▶ M9: snapshot.py (多源循环)
+                        │       │
+                        ├──▶ M9: watcher.py (多目录)
+                        │       │
+                        ├──▶ M9: diff.py (symlink 解析)
+                        │
+M8: db.py (Schema v3) ─┤──▶ M11: stats.py + info.py (platform 过滤)
+                        │       │
+                        │       ├──▶ M11: cli.py (--platform)
+                        │       ├──▶ M11: api.py ?platform=
+                        │       └──▶ M11: templates/ (平台切换器)
+                        │
+                        └──▶ M10: plugins/hss-skill-tracker/ (OpenClaw Hook)
+                                │
+                                └──▶ 通过 skill_ops.log 写回统一日志
 ```
