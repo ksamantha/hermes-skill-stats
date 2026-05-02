@@ -37,8 +37,9 @@ class LogEntry:
     skill: str
     category: str
 
-    # 🔥 v1.0.1: 平台标识
+    # 🔥 v1.0.1: 平台标识 + 源标识
     platform: str | None = None  # "hermes" | "openclaw" | "legacy"
+    source_key: str | None = None  # 源 key（如 "hermes", "openclaw-builtin"）
 
     # create / init
     source: str | None = None
@@ -61,8 +62,9 @@ class LogEntry:
             "ts": self.ts, "op": self.op.value,
             "skill": self.skill, "category": self.category,
         }
-        for key in ("platform", "source", "files", "size_bytes",
-                     "changed_files", "diff_bytes", "old_name", "use_source"):
+        for key in ("platform", "source_key", "source", "files",
+                     "size_bytes", "changed_files", "diff_bytes",
+                     "old_name", "use_source"):
             v = getattr(self, key)
             if v is not None:
                 d[key] = v

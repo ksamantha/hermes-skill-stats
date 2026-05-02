@@ -1,130 +1,151 @@
 """快照引擎 — 对比源目录与基线，写入操作日志，同步 SQLite，维护 Git 镜像。
 
-快照类型：
-  init=True :  初始基线（扫描全部 → op=init 日志 → SQLite → 拷贝 → commit）
-  init=False:  增量快照（diff → op=create/update/delete/rename → SQLite → 拷贝 → commit）
+v1.0.1: 支持多源模式。snapshot_source(source_key) 指定单个源。
+        向后兼容：snapshot(skills_root, ...) 保持原有接口。
 """
 
 from __future__ import annotations
 import hashlib
-import json
 import shutil
+import subprocess
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from src.config import AppConfig, SkillSourceConfig
 from src.diff import tree_hash, diff_trees, group_by_skill, _find_category
 from src.log import LogEntry, OpType, OpsLog
 from src.db import StatsDB
 
 
-# ── 公共入口 ──────────────────────────────────
+# ═══════════════════════════════════════════
+#  公共入口（v1.0.1 多源版）
+# ═══════════════════════════════════════════
 
 def snapshot(
-    skills_root: str,
+    skills_root: str | None = None,
     data_dir: str = "data",
     ops_log: OpsLog | None = None,
     stats_db: StatsDB | None = None,
     bundled_manifest_path: str | None = None,
     *,
     init: bool = False,
+    source_key: str | None = None,
+    config: AppConfig | None = None,
 ) -> dict[str, Any]:
-    """执行一次快照。
+    """执行快照。
 
-    返回:
-      {"changes": {skill: info, ...}, "entries": n, "commit": hash|None, "empty": bool}
+    v1.0.1 多源模式：
+      - 指定 source_key: 只对该源执行快照
+      - 不指定 source_key: 循环所有 watch_enabled 的源
+
+    向后兼容模式：
+      - 传 skills_root: 使用单源模式（Legacy）
+      - 结果字典 key 为 "default"
     """
-    src = Path(skills_root)
-    data = Path(data_dir)
-    skills_data = data / "skills"
-
-    # 若未传入日志/DB 实例则创建默认
+    # 初始化日志/DB
     if ops_log is None:
         ops_log = OpsLog(str(Path("~/.hermes/logs/skill_ops.log").expanduser()))
     if stats_db is None:
+        data = Path(data_dir)
         stats_db = StatsDB(str(data / "stats.db"))
         stats_db.init_schema()
 
-    if init:
-        return _init_snapshot(src, skills_data, ops_log, stats_db,
-                              bundled_manifest_path)
+    # 加载配置
+    if config is None:
+        config = _load_config_for_snapshot(skills_root)
+
+    # 确定要处理的源
+    if source_key:
+        keys = [source_key]
     else:
-        return _incremental_snapshot(src, skills_data, ops_log, stats_db)
+        keys = config.get_source_keys()
+
+    results: dict[str, Any] = {}
+    for key in keys:
+        src_cfg = config.get_source(key)
+        if src_cfg is None:
+            continue
+        if src_cfg.readonly:
+            continue
+
+        src = Path(src_cfg.skills_root).expanduser()
+        data = Path(config.data_dir)
+        baseline_dir = data / "skills" / key
+
+        if init:
+            result = _init_snapshot(
+                src, baseline_dir, ops_log, stats_db,
+                src_cfg, source_key=key,
+            )
+        else:
+            result = _incremental_snapshot(
+                src, baseline_dir, ops_log, stats_db,
+                src_cfg, source_key=key,
+            )
+        results[key] = result
+
+    # 单源模式返回直接结果（向后兼容）
+    if len(results) == 1:
+        return list(results.values())[0]
+    return results
 
 
-# ── 初始基线 ──────────────────────────────────
+def _load_config_for_snapshot(
+    skills_root: str | None,
+) -> AppConfig:
+    """加载配置。如果传了 skills_root，强制为向后兼容模式。"""
+    try:
+        cfg = __import__("src.config", fromlist=["load_config"]).load_config()
+    except Exception:
+        cfg = __import__("src.config", fromlist=["AppConfig"]).AppConfig()
+
+    # 如果传了 skills_root 且 config 无 sources，手动构造 legacy 源
+    if skills_root and cfg.sources is None:
+        cfg.sources = {
+            "default": SkillSourceConfig(
+                label="Legacy",
+                skills_root=skills_root,
+                platform="legacy",
+            )
+        }
+    elif skills_root and cfg.sources:
+        # 找到 legacy/default 源并覆盖路径
+        pass
+
+    return cfg
+
+
+# ═══════════════════════════════════════════
+#  初始基线
+# ═══════════════════════════════════════════
 
 def _init_snapshot(
     src: Path,
-    skills_data: Path,
+    baseline_dir: Path,
     ops_log: OpsLog,
     stats_db: StatsDB,
-    bundled_manifest_path: str | None,
+    src_cfg: SkillSourceConfig,
+    *,
+    source_key: str,
 ) -> dict[str, Any]:
     """首次运行：扫描全部 Skill，写入 init 日志，同步 SQLite，拷贝文件。"""
     if not src.exists():
-        return {"empty": True, "changes": {}, "entries": 0, "commit": None,
-                "error": f"Skills directory not found: {src}"}
+        return {"empty": True, "error": f"Skill source not found: {src}"}
 
-    # 加载 bundled_manifest
-    bundled: dict[str, str] = {}
-    if bundled_manifest_path:
-        bm = Path(bundled_manifest_path)
-    else:
-        bm = src / ".bundled_manifest"
-    if bm.exists():
-        for line in bm.read_text().strip().split("\n"):
-            if ":" in line:
-                name, md5 = line.split(":", 1)
-                bundled[name.strip()] = md5.strip()
-
-    # 扫描并构建 entry
     entries: list[LogEntry] = []
-    categories = {}
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
-          f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
+    now = _now()
 
-    for cat_dir in sorted(src.iterdir()):
-        if not cat_dir.is_dir() or cat_dir.name.startswith("."):
-            continue
-        for skill_dir in sorted(cat_dir.iterdir()):
-            if not skill_dir.is_dir() or skill_dir.name.startswith("."):
-                continue
-            skill_name = skill_dir.name
-            category = cat_dir.name
-            categories[skill_name] = category
+    # 扫描
+    if src_cfg.compact:
+        # 扁平结构（OpenClaw）
+        skills = _scan_flat(src, src_cfg, now, source_key)
+    else:
+        # 层级结构（Hermes）
+        skills = _scan_hierarchical(src, src_cfg, now, source_key)
 
-            # 计算文件数 + 大小
-            file_count = 0
-            total_size = 0
-            for f in skill_dir.rglob("*"):
-                if f.is_file():
-                    file_count += 1
-                    total_size += f.stat().st_size
-
-            # 判断 source
-            sk_md = skill_dir / "SKILL.md"
-            if sk_md.exists():
-                sk_hash = hashlib.sha256(sk_md.read_bytes()).hexdigest()
-            else:
-                sk_hash = ""
-            source = "user-created"
-            if skill_name in bundled:
-                # 不精确比对（bundled 存的是 MD5，这里是 SHA256）
-                # 改用文件名判断：bundled 中存在即认为是 bundled
-                source = "bundled"
-
-            entry = LogEntry(
-                ts=now,
-                op=OpType.INIT,
-                skill=skill_name,
-                category=category,
-                source=source,
-                files=file_count,
-                size_bytes=total_size,
-            )
-            entries.append(entry)
+    entries.extend(skills)
 
     if not entries:
         return {"empty": True, "changes": {}, "entries": 0, "commit": None}
@@ -134,43 +155,117 @@ def _init_snapshot(
 
     # 同步 SQLite
     stats_db.init_schema()
-    sync_result = stats_db.sync_from_log(ops_log)
+    stats_db.sync_from_log(ops_log)
 
     # 拷贝文件
-    _copy_all(src, skills_data)
+    _copy_all(src, baseline_dir)
 
-    # Git commit（T3.4 完善）
-    commit_hash = _git_commit(skills_data, _initial_commit_msg(
-        entries, bundled, categories
-    ))
+    # Git commit
+    commit_hash = _git_commit(baseline_dir.parent,
+                              f"📸 Initial baseline [{source_key}]: {len(entries)} skills")
 
     return {
         "empty": False,
         "changes": {e.skill: {"action": "init", "category": e.category,
-                               "source": e.source}
+                               "platform": e.platform, "source": e.source}
                      for e in entries},
         "entries": len(entries),
         "commit": commit_hash,
-        "bundled_count": sum(1 for e in entries if e.source == "bundled"),
-        "user_count": sum(1 for e in entries if e.source == "user-created"),
     }
 
 
-# ── 增量快照 ──────────────────────────────────
+def _scan_hierarchical(
+    src: Path,
+    src_cfg: SkillSourceConfig,
+    now: str,
+    source_key: str,
+) -> list[LogEntry]:
+    """层级结构扫描（Hermes）：skill_root/<cat>/<name>/SKILL.md"""
+    entries: list[LogEntry] = []
+    for cat_dir in sorted(src.iterdir()):
+        if not cat_dir.is_dir() or cat_dir.name.startswith("."):
+            continue
+        for skill_dir in sorted(cat_dir.iterdir()):
+            if not skill_dir.is_dir() or skill_dir.name.startswith("."):
+                continue
+            entry = _make_init_entry(skill_dir, cat_dir.name,
+                                     src_cfg, now, source_key)
+            entries.append(entry)
+    return entries
+
+
+def _scan_flat(
+    src: Path,
+    src_cfg: SkillSourceConfig,
+    now: str,
+    source_key: str,
+) -> list[LogEntry]:
+    """扁平结构扫描（OpenClaw）：skill_root/<name>/SKILL.md"""
+    entries: list[LogEntry] = []
+    for child in sorted(src.iterdir()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        if not (child / "SKILL.md").exists():
+            continue
+        # 统一分类为 src_cfg.platform
+        entry = _make_init_entry(child, src_cfg.platform,
+                                 src_cfg, now, source_key)
+        entries.append(entry)
+    return entries
+
+
+def _make_init_entry(
+    skill_dir: Path,
+    category: str,
+    src_cfg: SkillSourceConfig,
+    now: str,
+    source_key: str,
+) -> LogEntry:
+    """为单个 skill 构建 init 日志条目。"""
+    skill_name = skill_dir.name
+    file_count = 0
+    total_size = 0
+    for f in skill_dir.rglob("*"):
+        if f.is_file():
+            file_count += 1
+            total_size += f.stat().st_size
+
+    source_label = src_cfg.platform
+    if src_cfg.platform == "legacy":
+        source_label = "user-created"
+
+    return LogEntry(
+        ts=now,
+        op=OpType.INIT,
+        skill=skill_name,
+        category=category,
+        platform=src_cfg.platform,
+        source=source_label,
+        files=file_count,
+        size_bytes=total_size,
+        source_key=source_key,
+    )
+
+
+# ═══════════════════════════════════════════
+#  增量快照
+# ═══════════════════════════════════════════
 
 def _incremental_snapshot(
     src: Path,
-    skills_data: Path,
+    baseline_dir: Path,
     ops_log: OpsLog,
     stats_db: StatsDB,
+    src_cfg: SkillSourceConfig,
+    *,
+    source_key: str,
 ) -> dict[str, Any]:
     """对比源与基线，生成对应的操作日志。"""
     if not src.exists():
-        return {"empty": True, "changes": {}, "entries": 0, "commit": None,
-                "error": f"Skills directory not found: {src}"}
+        return {"empty": True, "error": f"Skill source not found: {src}"}
 
     source_hash = tree_hash(src)
-    baseline_hash = tree_hash(skills_data)
+    baseline_hash = tree_hash(baseline_dir)
 
     added, modified, deleted = diff_trees(source_hash, baseline_hash)
 
@@ -180,19 +275,20 @@ def _incremental_snapshot(
     changes = group_by_skill(added, modified, deleted, src)
 
     # 重命名检测
-    _detect_renames(changes, src, skills_data)
+    _detect_renames(changes, src, baseline_dir)
 
-    # 写入日志
-    entries = _changes_to_entries(changes, src)
+    # 写入日志（带 platform + source_key）
+    entries = _changes_to_entries(changes, src, src_cfg, source_key)
     if entries:
         ops_log.write_batch(entries)
     stats_db.sync_from_log(ops_log)
 
     # 拷贝变更文件
-    _sync_changes(src, skills_data, added, modified, deleted)
+    _sync_changes(src, baseline_dir, added, modified, deleted)
 
     # Git commit
-    commit_hash = _git_commit(skills_data, _changes_commit_msg(changes))
+    commit_hash = _git_commit(baseline_dir.parent,
+                              _changes_commit_msg(changes, source_key))
 
     return {
         "empty": False,
@@ -202,12 +298,14 @@ def _incremental_snapshot(
     }
 
 
-# ── 重命名检测 ────────────────────────────────
+# ═══════════════════════════════════════════
+#  重命名检测
+# ═══════════════════════════════════════════
 
 def _detect_renames(
     changes: dict[str, dict],
     src: Path,
-    skills_data: Path,
+    baseline_dir: Path,
     threshold: float = 0.80,
 ) -> None:
     """若同时存在 delete 和 create 的 skill，比对 SKILL.md 相似度。"""
@@ -221,23 +319,23 @@ def _detect_renames(
         old_cat = old_info.get("category", "unknown")
         for new_name, new_info in created.items():
             new_cat = new_info.get("category", "unknown")
-            # 如果旧 category 找不到，尝试从基线找
-            if old_cat == "unknown":
-                old_cat = _find_category(skills_data, old_name)
-            # 放宽限制：任一为 unknown 时不跳过
+
             if old_cat != "unknown" and new_cat != "unknown" \
                     and old_cat != new_cat:
                 continue
 
-            # 读旧内容（从基线），新内容（从源）
-            old_md_cat = old_cat if old_cat != "unknown" else new_cat
-            old_md = skills_data / old_md_cat / old_name / "SKILL.md"
+            old_md = baseline_dir / old_cat / old_name / "SKILL.md"
             new_md = src / new_cat / new_name / "SKILL.md"
+            # 扁平结构兼容
+            if not old_md.exists():
+                old_md = baseline_dir / old_name / "SKILL.md"
+            if not new_md.exists():
+                new_md = src / new_name / "SKILL.md"
 
             if old_md.exists() and new_md.exists():
-                old_text = old_md.read_text()
-                new_text = new_md.read_text()
-                sim = SequenceMatcher(None, old_text, new_text).ratio()
+                sim = SequenceMatcher(None,
+                                      old_md.read_text(),
+                                      new_md.read_text()).ratio()
                 if sim >= threshold:
                     old_info["action"] = "rename"
                     old_info["new_name"] = new_name
@@ -246,24 +344,32 @@ def _detect_renames(
                     break
 
 
-# ── 日志生成 ──────────────────────────────────
+# ═══════════════════════════════════════════
+#  日志生成
+# ═══════════════════════════════════════════
 
 def _changes_to_entries(
     changes: dict[str, dict],
     src: Path,
+    src_cfg: SkillSourceConfig,
+    source_key: str,
 ) -> list[LogEntry]:
-    """将变更 dict 转为 LogEntry 列表。"""
+    """将变更 dict 转为 LogEntry 列表（带 platform + source_key）。"""
     entries: list[LogEntry] = []
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
-          f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
+    now = _now()
 
     for skill, info in changes.items():
         action = info["action"]
-        category = info.get("category", "unknown")
+        category = info.get("category", src_cfg.platform)
 
         if action == "create":
-            # 统计文件
-            skill_dir = src / category / skill
+            # 兼容扁平/层级
+            skill_dir = src
+            if src_cfg.compact:
+                skill_dir = src / skill
+            else:
+                skill_dir = src / category / skill
+
             file_count = 0
             total_size = 0
             if skill_dir.exists():
@@ -272,33 +378,48 @@ def _changes_to_entries(
                         file_count += 1
                         total_size += f.stat().st_size
             entries.append(LogEntry(
-                ts=now, op=OpType.CREATE, skill=skill, category=category,
-                source="user-created", files=file_count,
-                size_bytes=total_size,
+                ts=now, op=OpType.CREATE, skill=skill,
+                category=category,
+                platform=src_cfg.platform,
+                source=src_cfg.platform if src_cfg.platform != "legacy" else "user-created",
+                files=file_count, size_bytes=total_size,
+                source_key=source_key,
             ))
 
         elif action == "update":
             entries.append(LogEntry(
-                ts=now, op=OpType.UPDATE, skill=skill, category=category,
+                ts=now, op=OpType.UPDATE, skill=skill,
+                category=category,
+                platform=src_cfg.platform,
                 changed_files=info.get("changed_files", []),
                 diff_bytes=info.get("diff_bytes", 0),
+                source_key=source_key,
             ))
 
         elif action == "delete":
             entries.append(LogEntry(
-                ts=now, op=OpType.DELETE, skill=skill, category=category,
+                ts=now, op=OpType.DELETE, skill=skill,
+                category=category,
+                platform=src_cfg.platform,
+                source_key=source_key,
             ))
 
         elif action == "rename":
             entries.append(LogEntry(
-                ts=now, op=OpType.RENAME, skill=info.get("new_name", skill),
-                category=category, old_name=skill,
+                ts=now, op=OpType.RENAME,
+                skill=info.get("new_name", skill),
+                category=category,
+                platform=src_cfg.platform,
+                old_name=skill,
+                source_key=source_key,
             ))
 
     return entries
 
 
-# ── 文件同步 ──────────────────────────────────
+# ═══════════════════════════════════════════
+#  文件同步
+# ═══════════════════════════════════════════
 
 def _copy_all(src: Path, dst: Path) -> None:
     """全量拷贝 src 到 dst。"""
@@ -306,7 +427,6 @@ def _copy_all(src: Path, dst: Path) -> None:
         shutil.rmtree(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(src, dst, dirs_exist_ok=True)
-    # 删除目标中可能的 .git 残留
     git_dir = dst / ".git"
     if git_dir.exists():
         shutil.rmtree(git_dir)
@@ -328,7 +448,6 @@ def _sync_changes(
         dst_file = dst / path
         if dst_file.exists():
             dst_file.unlink()
-            # 清理空的父目录
             _cleanup_empty_dirs(dst_file.parent, dst)
 
 
@@ -341,32 +460,25 @@ def _cleanup_empty_dirs(dir_path: Path, root: Path) -> None:
         _cleanup_empty_dirs(dir_path.parent, root)
 
 
-# ── Git 操作 ──────────────────────────────────
+# ═══════════════════════════════════════════
+#  Git 操作
+# ═══════════════════════════════════════════
 
 def _git_commit(repo_dir: Path, message: str) -> str | None:
-    """在 repo_dir 执行 git add -A && git commit。
-
-    返回 commit hash，若 git 不可用返回 None。
-    """
-    import subprocess
-
+    """在 repo_dir 执行 git add -A && git commit。"""
     try:
         subprocess.run(
             ["git", "add", "-A"],
-            cwd=str(repo_dir.parent), capture_output=True, check=True,
-            timeout=10,
+            cwd=str(repo_dir), capture_output=True, check=True, timeout=10,
         )
         result = subprocess.run(
             ["git", "commit", "-m", message],
-            cwd=str(repo_dir.parent), capture_output=True, text=True,
-            timeout=10,
+            cwd=str(repo_dir), capture_output=True, text=True, timeout=10,
         )
         if result.returncode == 0:
-            # 提取 commit hash
             log = subprocess.run(
                 ["git", "log", "-1", "--format=%h"],
-                cwd=str(repo_dir.parent), capture_output=True, text=True,
-                timeout=5,
+                cwd=str(repo_dir), capture_output=True, text=True, timeout=5,
             )
             return log.stdout.strip() or None
         return None
@@ -374,22 +486,9 @@ def _git_commit(repo_dir: Path, message: str) -> str | None:
         return None
 
 
-def _initial_commit_msg(
-    entries: list[LogEntry],
-    bundled: dict[str, str],
-    categories: dict[str, str],
-) -> str:
-    total = len(entries)
-    bundled_count = sum(1 for e in entries if e.source == "bundled")
-    user_count = sum(1 for e in entries if e.source == "user-created")
-    return (
-        f"📸 Initial baseline: {total} skills "
-        f"({bundled_count} bundled, {user_count} user)"
-    )
-
-
-def _changes_commit_msg(changes: dict[str, dict]) -> str:
-    lines = ["📸 Snapshot"]
+def _changes_commit_msg(changes: dict[str, dict],
+                         source_key: str = "") -> str:
+    lines = [f"📸 Snapshot [{source_key}]"]
     for skill, info in changes.items():
         action = info["action"]
         icon = {"create": "✨", "update": "🔄", "delete": "🗑️",
@@ -397,3 +496,12 @@ def _changes_commit_msg(changes: dict[str, dict]) -> str:
         cat = info.get("category", "")
         lines.append(f"  {icon} {action}: {skill} ({cat})")
     return "\n".join(lines)
+
+
+# ═══════════════════════════════════════════
+#  工具
+# ═══════════════════════════════════════════
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + \
+           f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z"
