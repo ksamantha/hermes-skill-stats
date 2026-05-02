@@ -57,7 +57,18 @@ def snapshot(
         config = _load_config_for_snapshot(skills_root)
 
     # 确定要处理的源
-    if source_key:
+    # 如果传了 skills_root（向后兼容），强制使用单源模式
+    if skills_root:
+        # 构造一个仅包含该路径的临时源
+        keys = ["default"]
+        config.sources = {
+            "default": SkillSourceConfig(
+                label="Legacy",
+                skills_root=str(Path(skills_root).expanduser()),
+                platform="legacy",
+            )
+        }
+    elif source_key:
         keys = [source_key]
     else:
         keys = config.get_source_keys()
@@ -95,25 +106,11 @@ def snapshot(
 def _load_config_for_snapshot(
     skills_root: str | None,
 ) -> AppConfig:
-    """加载配置。如果传了 skills_root，强制为向后兼容模式。"""
+    """加载配置。当 skills_root 为 None 时（多源模式）从项目配置加载。"""
     try:
         cfg = __import__("src.config", fromlist=["load_config"]).load_config()
     except Exception:
         cfg = __import__("src.config", fromlist=["AppConfig"]).AppConfig()
-
-    # 如果传了 skills_root 且 config 无 sources，手动构造 legacy 源
-    if skills_root and cfg.sources is None:
-        cfg.sources = {
-            "default": SkillSourceConfig(
-                label="Legacy",
-                skills_root=skills_root,
-                platform="legacy",
-            )
-        }
-    elif skills_root and cfg.sources:
-        # 找到 legacy/default 源并覆盖路径
-        pass
-
     return cfg
 
 
