@@ -333,20 +333,18 @@ def _cmd_config(args, cfg):
 def _cmd_watch(cfg):
     try:
         from src.watcher import watch
-        watch(cfg.skills_root)
+        ops_log = _get_log(cfg)
+        watch(cfg.skills_root, ops_log)
     except ImportError:
         print("⚠ watcher module not yet implemented (M7)")
 
 
 def _cmd_serve(args, cfg):
-    try:
-        from src.server import serve
-        serve(
-            host=args.host or cfg.server.host,
-            port=args.port or cfg.server.port,
-        )
-    except ImportError:
-        print("⚠ server module not yet implemented (M5)")
+    from src.server import serve
+    serve(
+        host=args.host or cfg.server.host,
+        port=args.port or cfg.server.port,
+    )
 
 
 # ── helpers ───────────────────────────────────
@@ -358,3 +356,7 @@ def _get_db(cfg) -> StatsDB:
 def _get_log(cfg) -> OpsLog:
     return OpsLog(cfg.log.path, cfg.log.max_size_mb,
                   cfg.log.max_files, cfg.log.retention_days)
+
+
+if __name__ == "__main__":
+    main()
