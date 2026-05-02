@@ -186,8 +186,9 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 | 组件 | 数据来源 |
 |------|----------|
 | 统计卡片 (Skills/Creates/Updates/Deletes/Uses) | SQLite `skills` 表聚合 |
-| 变更趋势图 (折线图 7/30/90天) | SQLite `daily_stats` 表 |
-| 使用趋势图 (折线图 7/30/90天) | SQLite `daily_usage` 表 |
+| 变更趋势图 (折线图 7/30/90天) | SQLite `daily_stats` 表（按天）或 `skill_ops.log` 直接分桶（按分钟） |
+| 使用趋势图 (折线图 7/30/90天) | SQLite `daily_usage` 表（按天）或 `skill_ops.log` 直接分桶（按分钟） |
+| 趋势图数据间隔选择 | 后端 `?interval=N` 参数：0=按天(SQLite)，30=30分钟分桶，60=1小时分桶 |
 | Top 10 最活跃 Skills（按修改次数） | SQLite `skills` 表按 `update_count DESC` |
 | 🔥 常用 Skills（按使用次数） | SQLite `skills` 表按 `use_count DESC` |
 | 分类分布 (柱状图) | SQLite `skills` 表 `GROUP BY category` |
@@ -234,8 +235,8 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 | `/api/skills/<name>` | SQLite + 文件系统 | Skill 详情 |
 | `/api/skills/<name>/content` | 文件系统 | SKILL.md 渲染 HTML |
 | `/api/skills/<name>/file/<path>` | 文件系统 | 附属文件内容 |
-| `/api/trends` | SQLite `daily_stats` | 变更趋势数据 |
-| `/api/usage` | SQLite `daily_usage` | 使用趋势数据 |
+| `/api/trends` | SQLite `daily_stats`（`?interval=0`）<br>`skill_ops.log` 直接分桶（`?interval=30\|60`） | 变更趋势数据，支持按天/30m/1h 间隔 |
+| `/api/usage` | SQLite `daily_usage`（`?interval=0`）<br>`skill_ops.log` 直接分桶（`?interval=30\|60`） | 使用趋势数据，支持按天/30m/1h 间隔 |
 | `/api/top-uses` | SQLite | 🔥 常用 Skills Top N（按 `use_count DESC`） |
 | `/api/events` | `skill_ops.log` | 操作事件流（含 `op=use` 事件） |
 | `/api/config` | 配置文件 | 当前配置 |

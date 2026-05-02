@@ -117,16 +117,22 @@ def api_skill_detail(request: Request, name: str):
 # ═══════════════════════════════════════════
 
 @router.get("/trends")
-def api_trends(request: Request, days: int = 30):
-    """每日变更趋势。"""
+def api_trends(request: Request, days: int = 30, interval: int = 0):
+    """变更趋势。interval=0 按天聚合；>0 按指定分钟数分桶（从日志直接读）。"""
     db = _get_db(request)
+    if interval > 0 and interval < 1440:
+        ops_log = _get_log(request)
+        return {"ok": True, "data": _bucket_from_log(ops_log, days, interval)}
     return {"ok": True, "data": db.trends(days)}
 
 
 @router.get("/usage")
-def api_usage(request: Request, days: int = 30):
-    """每日使用趋势。"""
+def api_usage(request: Request, days: int = 30, interval: int = 0):
+    """使用趋势。interval=0 按天聚合；>0 按指定分钟数分桶。"""
     db = _get_db(request)
+    if interval > 0 and interval < 1440:
+        ops_log = _get_log(request)
+        return {"ok": True, "data": _bucket_from_log(ops_log, days, interval, use_only=True)}
     return {"ok": True, "data": db.usage_trends(days)}
 
 
@@ -234,6 +240,81 @@ def api_skill_file(request: Request, name: str, file_path: str):
         return PlainTextResponse(target.read_text())
     else:
         raise HTTPException(415, "Binary file — view not supported")
+
+
+# ═══════════════════════════════════════════
+#  辅助: 日志分桶
+# ═══════════════════════════════════════════
+
+def _bucket_from_log(ops_log, days: int, interval_min: int,
+                     use_only: bool = False) -> list[dict]:
+    """从日志读取指定时间范围内的条目，按 interval_min 分桶聚合。
+
+    返回: [{"label": "15:00", "creates": 1, "updates": 0, "deletes": 0, "uses": 0}, ...]
+    """
+    import json
+    from datetime import datetime, timezone, timedelta
+    from collections import defaultdict
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    cutoff_ts = cutoff.strftime("%Y-%m-%dT%H:%M")
+    interval_s = interval_min * 60
+
+    buckets: dict[int, dict] = defaultdict(
+        lambda: {"creates": 0, "updates": 0, "deletes": 0, "uses": 0})
+
+    # 遍历所有日志文件
+    for f in ops_log._all_log_files():
+        with open(f, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                ts = e.get("ts", "")
+                if ts < cutoff_ts:
+                    continue
+                op = e.get("op", "")
+                # 解析时间戳到 epoch
+                try:
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    epoch = int(dt.timestamp())
+                except (ValueError, TypeError):
+                    continue
+                bucket_key = (epoch // interval_s) * interval_s
+                if op in ("create", "init"):
+                    buckets[bucket_key]["creates"] += 1
+                elif op == "update":
+                    buckets[bucket_key]["updates"] += 1
+                elif op == "delete":
+                    buckets[bucket_key]["deletes"] += 1
+                elif op == "use":
+                    buckets[bucket_key]["uses"] += 1
+
+    if not buckets:
+        return []
+
+    # 排序并格式化 label
+    result = []
+    for key in sorted(buckets):
+        dt = datetime.fromtimestamp(key, tz=timezone.utc)
+        if interval_min < 60:
+            label = dt.strftime("%H:%M")
+        elif interval_min < 1440:
+            # Show date for day boundaries
+            if dt.hour == 0 and dt.minute == 0:
+                label = dt.strftime("%m-%d")
+            else:
+                label = dt.strftime("%H:%M")
+        else:
+            label = dt.strftime("%m-%d")
+        item = {"label": label, **buckets[key]}
+        result.append(item)
+
+    return result
 
 
 # ═══════════════════════════════════════════

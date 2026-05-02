@@ -872,14 +872,20 @@ def skill_detail(request: Request, name: str):
     }
 
 @router.get("/trends")
-def trends(request: Request, days: int = 30):
-    """每日创建/更新/删除趋势。"""
+def trends(request: Request, days: int = 30, interval: int = 0):
+    """变更趋势。interval=0 按天(SQLite)；>0 从日志按 N 分钟分桶。"""
+    if interval > 0 and interval < 1440:
+        ops_log: OpsLog = request.state.ops_log
+        return {"ok": True, "data": _bucket_from_log(ops_log, days, interval)}
     db: StatsDB = request.state.db
     return {"ok": True, "data": db.trends(days)}
 
 @router.get("/usage")
-def usage_trends(request: Request, days: int = 30):
-    """🔥 每日使用趋势。"""
+def usage_trends(request: Request, days: int = 30, interval: int = 0):
+    """🔥 使用趋势。interval=0 按天(SQLite)；>0 从日志按 N 分钟分桶。"""
+    if interval > 0 and interval < 1440:
+        ops_log: OpsLog = request.state.ops_log
+        return {"ok": True, "data": _bucket_from_log(ops_log, days, interval, use_only=True)}
     db: StatsDB = request.state.db
     return {"ok": True, "data": db.usage_trends(days)}
 
@@ -907,6 +913,44 @@ def get_config(request: Request):
         }
     }
 ```
+
+#### 2.7.2b 日志分桶辅助函数
+
+```python
+def _bucket_from_log(ops_log: OpsLog, days: int, interval_min: int,
+                     use_only: bool = False) -> list[dict]:
+    """从日志文件直接读取指定时间范围内的条目，按 interval_min 分钟分桶聚合。
+
+    当 interval_min > 0 时，跳过 SQLite 直接从 skill_ops.log（含轮转文件）扫描。
+    返回: [{"label": "15:00", "creates": 1, "updates": 0, "uses": 0}, ...]
+    """
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    interval_s = interval_min * 60
+    buckets: dict[int, dict] = defaultdict(
+        lambda: {"creates": 0, "updates": 0, "deletes": 0, "uses": 0})
+
+    for f in ops_log._all_log_files():
+        for line in open(f):
+            e = json.loads(line)
+            if e["ts"] < cutoff_str: continue
+            epoch = int(datetime.fromisoformat(e["ts"].replace("Z","+00:00")).timestamp())
+            key = (epoch // interval_s) * interval_s
+            if e["op"] in ("create","init"): buckets[key]["creates"] += 1
+            elif e["op"] == "update": buckets[key]["updates"] += 1
+            elif e["op"] == "delete": buckets[key]["deletes"] += 1
+            elif e["op"] == "use": buckets[key]["uses"] += 1
+
+    return [{"label": format_label(ts, interval_min), **v}
+            for ts, v in sorted(buckets.items())]
+```
+
+**何时选择分桶 vs SQLite**：
+
+| `interval` 参数 | 数据源 | 粒度 | 适用 |
+|----------------|--------|------|------|
+| `0`（默认） | SQLite `daily_stats` / `daily_usage` | 按天 | 日常趋势查看 |
+| `30` | `skill_ops.log` 直接扫描 | 30 分钟 | 当天实时监控 |
+| `60` | `skill_ops.log` 直接扫描 | 1 小时 | 当天粗粒度 |
 
 #### 2.7.3 启动流程
 

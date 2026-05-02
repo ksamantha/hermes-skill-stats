@@ -15,10 +15,18 @@
 <div class="card chart-box">
   <div class="chart-header">
     <h3>📈 变更趋势</h3>
-    <div class="chart-tabs" id="change-tabs">
-      <button class="chart-tab" data-days="7">7天</button>
-      <button class="chart-tab active" data-days="30">30天</button>
-      <button class="chart-tab" data-days="90">90天</button>
+    <div style="display:flex;gap:8px">
+      <div class="chart-tabs" id="change-tabs">
+        <button class="chart-tab" data-days="7">7天</button>
+        <button class="chart-tab active" data-days="30">30天</button>
+        <button class="chart-tab" data-days="90">90天</button>
+      </div>
+      <span style="color:var(--border);margin:0 2px">|</span>
+      <div class="chart-tabs" id="change-int-tabs">
+        <button class="chart-tab active" data-min="0">按天</button>
+        <button class="chart-tab" data-min="60">1h</button>
+        <button class="chart-tab" data-min="30">30m</button>
+      </div>
     </div>
   </div>
   <canvas id="changeChart" height="100"></canvas>
@@ -27,10 +35,18 @@
 <div class="card chart-box">
   <div class="chart-header">
     <h3>📈 使用趋势</h3>
-    <div class="chart-tabs" id="usage-tabs">
-      <button class="chart-tab" data-days="7">7天</button>
-      <button class="chart-tab active" data-days="30">30天</button>
-      <button class="chart-tab" data-days="90">90天</button>
+    <div style="display:flex;gap:8px">
+      <div class="chart-tabs" id="usage-tabs">
+        <button class="chart-tab" data-days="7">7天</button>
+        <button class="chart-tab active" data-days="30">30天</button>
+        <button class="chart-tab" data-days="90">90天</button>
+      </div>
+      <span style="color:var(--border);margin:0 2px">|</span>
+      <div class="chart-tabs" id="usage-int-tabs">
+        <button class="chart-tab active" data-min="0">按天</button>
+        <button class="chart-tab" data-min="60">1h</button>
+        <button class="chart-tab" data-min="30">30m</button>
+      </div>
     </div>
   </div>
   <canvas id="usageChart" height="80"></canvas>
@@ -67,6 +83,7 @@
 <script>
 let changeChart, usageChart, categoryChart;
 let changeDays = 30, usageDays = 30;
+let changeInterval = 0, usageInterval = 0;  // 0=按天, else=分钟数
 let failCount = 0;
 
 // ── 图表初始化 ──────────────────────────────
@@ -140,11 +157,15 @@ async function refreshDashboard() {
     animateNumber(document.getElementById('stat-uses'), s.total_uses);
 
     // 变更趋势
-    const trends = await API('/trends', { days: changeDays });
+    const trendParams = { days: changeDays };
+    if (changeInterval > 0) trendParams.interval = changeInterval;
+    const trends = await API('/trends', trendParams);
     updateTrendChart(changeChart, trends.data, ['creates','updates','deletes']);
 
     // 使用趋势
-    const usage = await API('/usage', { days: usageDays });
+    const usageParams = { days: usageDays };
+    if (usageInterval > 0) usageParams.interval = usageInterval;
+    const usage = await API('/usage', usageParams);
     updateTrendChart(usageChart, usage.data, ['uses']);
 
     // 变更 Top 10
@@ -184,7 +205,7 @@ async function refreshDashboard() {
 }
 
 function updateTrendChart(chart, data, fields) {
-  chart.data.labels = data.map(d => d.date);
+  chart.data.labels = data.map(d => d.label || d.date);
   fields.forEach((f, i) => {
     chart.data.datasets[i].data = data.map(d => d[f] || 0);
   });
@@ -214,6 +235,22 @@ document.getElementById('usage-tabs').addEventListener('click', e => {
   document.querySelectorAll('#usage-tabs .chart-tab').forEach(t => t.classList.remove('active'));
   e.target.classList.add('active');
   usageDays = parseInt(e.target.dataset.days);
+  refreshDashboard();
+});
+
+// ── 间隔切换 ────────────────────────────────
+document.getElementById('change-int-tabs').addEventListener('click', e => {
+  if (!e.target.classList.contains('chart-tab')) return;
+  document.querySelectorAll('#change-int-tabs .chart-tab').forEach(t => t.classList.remove('active'));
+  e.target.classList.add('active');
+  changeInterval = parseInt(e.target.dataset.min);
+  refreshDashboard();
+});
+document.getElementById('usage-int-tabs').addEventListener('click', e => {
+  if (!e.target.classList.contains('chart-tab')) return;
+  document.querySelectorAll('#usage-int-tabs .chart-tab').forEach(t => t.classList.remove('active'));
+  e.target.classList.add('active');
+  usageInterval = parseInt(e.target.dataset.min);
   refreshDashboard();
 });
 
