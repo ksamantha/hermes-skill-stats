@@ -1,37 +1,45 @@
-"""实时监听 — 双通道 watchdog 监听 Skills 目录变更。
+"""实时监听 — 多目录 watchdog 监听。
 
-通道 A: IN_MODIFY / IN_CLOSE_WRITE → 防抖 500ms → 自动 snapshot
-通道 B: IN_ACCESS               → 防抖 1s   → 写入 use 日志
+v1.0.1: 支持多个源同时监听，每个源独立 Observer。
 """
 
 from __future__ import annotations
-import os
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 from src.log import LogEntry, OpType, OpsLog
 from src.diff import _find_category
+from src.config import AppConfig, SkillSourceConfig
 
 
 class DebouncedHandler(FileSystemEventHandler):
     """双通道: IN_ACCESS → use 事件 | 其他文件事件 → snapshot。"""
 
-    MODIFY_DEBOUNCE_S = 0.5    # 修改类事件防抖 500ms
-    ACCESS_DEBOUNCE_S  = 1.0   # 读取类事件防抖 1s (仅去 I/O 噪音)
+    MODIFY_DEBOUNCE_S = 0.5
+    ACCESS_DEBOUNCE_S = 1.0
 
-    def __init__(self, snapshot_cb, use_cb):
+    def __init__(
+        self,
+        snapshot_cb: Callable,
+        use_cb: Callable[[str, str, str], None],
+        platform: str,
+        source_key: str,
+    ):
         super().__init__()
         self._snapshot = snapshot_cb
         self._use = use_cb
+        self._platform = platform
+        self._source_key = source_key
         self._modify_timer: threading.Timer | None = None
         self._modify_pending: set = set()
-        self._access_last: dict[str, float] = {}  # path → last logged epoch
+        self._access_last: dict[str, float] = {}
 
     def on_any_event(self, event):
         path = event.src_path
@@ -41,7 +49,6 @@ class DebouncedHandler(FileSystemEventHandler):
         etype = event.event_type
 
         if etype in ("modified", "created", "deleted", "moved", "closed"):
-            # 修改类事件 → 防抖后调 snapshot
             self._modify_pending.add(path)
             if self._modify_timer:
                 self._modify_timer.cancel()
@@ -51,82 +58,96 @@ class DebouncedHandler(FileSystemEventHandler):
             self._modify_timer.start()
 
         elif etype == "opened":
-            # 读取事件 → 1 秒防抖去 I/O 噪音，不做语义去重
             now = time.time()
             last = self._access_last.get(path, 0)
             if now - last >= self.ACCESS_DEBOUNCE_S:
                 self._access_last[path] = now
             else:
-                return  # 合并噪音
+                return
             skill_name = Path(path).parent.name
-            self._use(skill_name)
+            self._use(skill_name, self._platform, self._source_key)
 
     def _fire_modify(self):
-        self._snapshot(self._modify_pending)
+        self._snapshot(self._modify_pending, self._source_key)
         self._modify_pending.clear()
 
 
-def watch(skills_root: str, ops_log: OpsLog) -> None:
-    """启动实时文件监听。
-
-    - 修改/创建/删除 SKILL.md → 自动执行 snapshot(init=False)
-    - 读取 SKILL.md          → 自动写入 op=use 日志
-    """
-    src = Path(skills_root)
-    if not src.exists():
-        print(f"❌ Skills directory not found: {skills_root}")
-        sys.exit(1)
-
-    print(f"🔍 Watching {src} for changes...")
-    print(f"   IN_MODIFY → auto snapshot")
-    print(f"   IN_ACCESS → auto use logging")
-    print(f"   Press Ctrl+C to stop\n")
-
+def watch(
+    config: AppConfig,
+    ops_log: OpsLog,
+) -> None:
+    """为所有 watch_enabled=true 的源启动独立 Observer。"""
     from src.snapshot import snapshot
     from src.db import StatsDB
 
-    # 初始化 SQLite
-    data_dir = Path("data")
+    data_dir = Path(config.data_dir)
     stats_db = StatsDB(str(data_dir / "stats.db"))
     stats_db.init_schema()
 
-    # 同步一次最新状态
-    snapshot(str(src), str(data_dir), ops_log=ops_log, stats_db=stats_db,
-             init=False)
+    observers: list[tuple[str, Observer]] = []
 
-    def on_change(paths):
-        print(f"  🔔 Detected change in {len(paths)} file(s) → snapshot")
-        result = snapshot(str(src), str(data_dir),
-                          ops_log=ops_log, stats_db=stats_db, init=False)
-        if result.get("empty"):
-            print("     (no changes)")
-        else:
-            for skill, info in result.get("changes", {}).items():
-                print(f"     {info['action']} {skill}")
+    # 同步一次最新状态 + 启动监听
+    for source_key, src_cfg in config.sources.items() if config.sources else []:
+        if not src_cfg.watch_enabled or src_cfg.readonly:
+            continue
 
-    def on_use(skill_name: str):
-        cat = _find_category(src, skill_name)
-        now = _now_iso()
-        entry = LogEntry(
-            ts=now, op=OpType.USE, skill=skill_name,
-            category=cat, use_source="watch",
+        src_root = Path(src_cfg.skills_root).expanduser()
+        if not src_root.exists():
+            print(f"  ⚠ Skip {src_cfg.label}: directory not found ({src_root})")
+            continue
+
+        # 先同步一次
+        snapshot(source_key=source_key, init=False)
+
+        def on_change(_paths, sk=source_key):
+            print(f"  🔔 [{sk}] Detected change → snapshot")
+            result = snapshot(source_key=sk, init=False)
+            if isinstance(result, dict) and result.get("empty"):
+                pass
+            elif isinstance(result, dict):
+                for skill, info in result.get("changes", {}).items():
+                    print(f"     {info['action']} {skill}")
+
+        def on_use(skill_name: str, platform: str, sk: str):
+            cat = _find_category(src_root, skill_name)
+            if not cat:
+                cat = platform
+            now = _now_iso()
+            entry = LogEntry(
+                ts=now, op=OpType.USE, skill=skill_name,
+                category=cat, platform=platform,
+                use_source="watch", source_key=sk,
+            )
+            ops_log.write(entry)
+            stats_db.sync_from_log(ops_log)
+            print(f"  🐝 use [{sk}]: {skill_name}")
+
+        handler = DebouncedHandler(
+            on_change, on_use,
+            platform=src_cfg.platform,
+            source_key=source_key,
         )
-        ops_log.write(entry)
-        stats_db.sync_from_log(ops_log)
-        print(f"  🐝 use: {skill_name} ({cat})")
+        observer = Observer()
+        observer.schedule(handler, str(src_root), recursive=True)
+        observer.start()
+        observers.append((source_key, observer))
+        print(f"  👁️ Watching {src_cfg.label}: {src_root}")
 
-    handler = DebouncedHandler(on_change, on_use)
-    observer = Observer()
-    observer.schedule(handler, str(src), recursive=True)
-    observer.start()
+    if not observers:
+        print("  ⚠ No watcher-enabled sources found.")
+        print("     Enable watch_enabled in config or set sources.")
+        return
 
     try:
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
-        observer.stop()
-        observer.join()
-        print("\n⏹ Watch stopped.")
+        print("\n⏹ Stopping watchers...")
+        for sk, obs in observers:
+            obs.stop()
+        for sk, obs in observers:
+            obs.join()
+        print("⏹ Watch stopped.")
 
 
 def _now_iso() -> str:

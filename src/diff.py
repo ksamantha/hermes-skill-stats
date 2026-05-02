@@ -11,8 +11,14 @@ import hashlib
 from pathlib import Path
 
 
-def tree_hash(root: Path) -> dict[str, str]:
+def tree_hash(root: Path, resolve_symlinks: bool = False) -> dict[str, str]:
     """递归遍历目录，计算每个文件的 SHA256。
+
+    参数：
+        root: 根目录路径
+        resolve_symlinks: 
+          - True: symlink 解析到真实路径后读取内容（避免重复哈希）
+          - False: 按文件系统默认行为处理（跟随目录 symlink）
 
     跳过 .git 目录和目录条目本身。
     返回 {相对路径: 十六进制哈希}。
@@ -20,10 +26,23 @@ def tree_hash(root: Path) -> dict[str, str]:
     result: dict[str, str] = {}
     if not root.exists():
         return result
-    for f in root.rglob("*"):
-        if f.is_file() and ".git" not in f.parts:
+
+    for f in sorted(root.rglob("*")):
+        if ".git" in f.parts:
+            continue
+
+        if resolve_symlinks and f.is_symlink() and not f.is_dir():
+            # 解析到真实路径再哈希
+            real = f.resolve()
+            if real.exists() and real.is_file():
+                rel = f.relative_to(root)
+                result[str(rel)] = hashlib.sha256(real.read_bytes()).hexdigest()
+            continue
+
+        if f.is_file():
             rel = f.relative_to(root)
             result[str(rel)] = hashlib.sha256(f.read_bytes()).hexdigest()
+
     return result
 
 

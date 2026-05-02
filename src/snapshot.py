@@ -293,8 +293,8 @@ def _incremental_snapshot(
     if not src.exists():
         return {"empty": True, "error": f"Skill source not found: {src}"}
 
-    source_hash = tree_hash(src)
-    baseline_hash = tree_hash(baseline_dir)
+    source_hash = tree_hash(src, resolve_symlinks=src_cfg.resolve_symlinks)
+    baseline_hash = tree_hash(baseline_dir, resolve_symlinks=src_cfg.resolve_symlinks)
 
     added, modified, deleted = diff_trees(source_hash, baseline_hash)
 
