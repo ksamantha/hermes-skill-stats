@@ -4,14 +4,41 @@
 
 **项目名称**：Hermes Skill Stats（简称 `hss`）
 
-**一句话描述**：对 Hermes Agent 的 Skills 进行变更追踪、统计分析、详情查看的 CLI 工具 + Web Dashboard。
+**一句话描述**：对 Hermes Agent 的 Skills 进行变更追踪、统计分析、详情查看的 CLI 工具 + 实时 Web Dashboard。
 
 **核心价值**：
-1. **审计追溯**：填补 Hermes Agent 没有 Skill 操作历史的空白，追踪每个 Skill 的创建、修改、删除
-2. **可视化洞察**：通过 Web Dashboard 直观查看统计、排名、趋势，无需记忆 CLI 命令
+1. **审计追溯**：通过操作日志完整记录每个 Skill 的创建、修改、删除历史
+2. **可视化洞察**：Web Dashboard 实时展示统计、排名、趋势，自动刷新数据
 3. **Skill 浏览**：按分类浏览所有 Skill，查看完整文档内容（介绍、使用方法、场景等）
 
 **用户角色**：单个开发者（本人使用），不涉及多用户/权限控制。
+
+---
+
+## 总体架构
+
+```
+~/.hermes/skills/  ──watch──▶  hss watch (inotify 实时监听)
+       │                            │
+       │ (手动)                      ▼
+       ├──────────────▶  hss snapshot ──▶  skill_ops.log (JSONL 操作日志)
+       │                            │           │
+       ▼                            ▼           ▼ log replay
+  data/skills/ (git)        SQLite (stats.db)  ◀── hss db-sync
+                                                    │
+                                                    ▼
+                                              hss serve (FastAPI)
+                                                    │
+                                              ┌─────┴─────┐
+                                              │  API + UI  │
+                                              │(实时轮询刷新)│
+                                              └───────────┘
+```
+
+**数据流三原则**：
+1. **日志是事件源头**：所有变更先写入 `skill_ops.log`（JSONL 格式）
+2. **SQLite 是查询引擎**：统计数据预聚合到 SQLite，Dashboard / CLI 查询走 SQL
+3. **文件系统是内容源**：Skill 详情（SKILL.md 正文）实时读取 `~/.hermes/skills/`，不缓存
 
 ---
 
@@ -25,11 +52,9 @@
 1. 扫描 `~/.hermes/skills/` 下所有 Skill 目录
 2. 将完整目录树拷贝到项目 `data/skills/`
 3. 解析 `.bundled_manifest`，交叉比对当前文件哈希
-4. 在 Git commit message 中标注：
-   - 哪些是 bundled（未修改）的 Skill
-   - 哪些是 bundled 但已修改的 Skill
-   - 哪些是用户自建的 Skill
-5. 生成 `data/skills_manifest.json` 作为快速索引
+4. 为每个 Skill 写入一条 `create` 日志记录
+5. 将基线数据导入 SQLite
+6. Git commit 作为初始快照
 
 **输出示例**：
 ```
@@ -37,261 +62,107 @@
    83 bundled skills (5 modified)
    5 user-created skills
    88 total skills
+   ↳ 88 log entries written
+   ↳ SQLite initialized
    Commit: a1b2c3d
 ```
 
 **验收标准**：
-- [ ] `data/skills/` 与 `~/.hermes/skills/` 内容完全一致（除 `.git` 目录）
-- [ ] commit message 包含完整的变更分类
-- [ ] `data/skills_manifest.json` 生成正确
+- [ ] `data/skills/` 与源目录内容一致
+- [ ] 88 条日志记录全部写入 `skill_ops.log`
+- [ ] SQLite `skills` 表包含全部 88 条记录
+- [ ] Git 初始 commit 生成
 
 ---
 
-### F2：增量快照（`hss snapshot`）
+### F2：增量快照 + 日志记录（`hss snapshot`）
 
 **触发条件**：初始基线建立后，用户手动或 cron 触发。
 
 **行为**：
 1. 重新扫描 `~/.hermes/skills/`
-2. 与 `data/skills/`（Git HEAD 状态）逐文件对比
-3. 识别三类变更并生成列表
-4. 更新 `data/skills/` 以匹配当前状态
-5. Git commit 并输出变更摘要
-6. 更新 `data/skills_manifest.json`
+2. 与 `data/skills/` 逐文件哈希对比
+3. 识别变更并**写入操作日志**：
+   - 新增 Skill → `{"op": "create", ...}`
+   - 修改 Skill → `{"op": "update", "changed_files": [...], ...}`
+   - 删除 Skill → `{"op": "delete", ...}`
+4. **同步 SQLite**：将日志中的新事件增量应用到数据库
+5. 更新 `data/skills/`，Git commit
 
 **输出示例**：
 ```
 📸 Snapshot @ 2026-05-02 14:30:00
-   ✨ Created: my-new-skill (productivity)
-   🔄 Updated: aws-msp-case-study-writing (1 file changed)
-   🗑️  Deleted: old-unused-skill
+   ✨ Created: my-new-skill (productivity)  → logged
+   🔄 Updated: aws-msp-case-study-writing (1 file)  → logged
+   🗑️  Deleted: old-unused-skill  → logged
+   ↳ 3 events → SQLite synced
    Commit: e4f5g6h
 ```
 
 **特殊处理**：
-- **无变更**：输出 "No changes detected." 且不产生 commit
-- **重命名启发式**：若一个 Skill 消失、另一个新增且 SKILL.md 内容相似度 > 80%，提示 "⚠ Possible rename detected: A → B"
+- **无变更**：不产生日志、不更新 SQLite、不 commit
+- **重命名启发式**：相似度 > 80% 时将 `delete(old) + create(new)` 合并为 `rename` 事件
 
 **验收标准**：
-- [ ] 正确检测所有文件级变更（内容模式 + 哈希双重验证）
-- [ ] 能区分文件内容修改 vs 仅有 mtime 变化的假修改
-- [ ] 无变更时不产生空 commit
-- [ ] 重命名启发式能正确提示
+- [ ] 操作日志格式正确（合规 JSON，一行一条）
+- [ ] SQLite 增量同步原子性（要么全部成功要么回滚）
+- [ ] 无变更时不产生任何副作用
+- [ ] rename 检测准确率 > 90%
 
 ---
 
-### F3：统计概览（`hss stats`）
+### F3：CLI 统计（`hss stats`）
 
-**子命令**：
-```bash
-hss stats                          # 全局统计概览
-hss stats --skill <name>           # 单个 Skill 统计
-hss stats --category <cat>         # 按分类统计
-hss stats --since 2026-04-01       # 时间范围过滤
-hss stats --top 10                 # Top N 最活跃 Skill
-```
-
-**全局输出示例**：
-```
-┌─────────────────────────┬────────┬────────┬────────┬──────────┐
-│ Category                │ Skills │ Creates│ Updates│ Deletes  │
-├─────────────────────────┼────────┼────────┼────────┼──────────┤
-│ creative                │     18 │      2 │     15 │      0   │
-│ software-development    │     10 │      1 │      8 │      0   │
-│ productivity            │      9 │      1 │      5 │      0   │
-│ research                │      7 │      4 │     12 │      1   │
-│ mlops                   │     13 │      0 │      3 │      0   │
-│ ...                     │    ... │    ... │    ... │    ...   │
-├─────────────────────────┼────────┼────────┼────────┼──────────┤
-│ TOTAL                   │     88 │      8 │     43 │      1   │
-└─────────────────────────┴────────┴────────┴────────┴──────────┘
-```
-
-**单个 Skill 输出示例**：
-```
-Skill: aws-msp-case-study-writing
-  Category:    research
-  Source:      user-created
-  Created:     2026-04-15 10:22:00
-  Last update: 2026-05-01 18:45:00
-  Creates:     1
-  Updates:     7
-  Deletes:     0
-  Commits:     8
-```
-
-**验收标准**：
-- [ ] 表格对齐，中文/英文混合宽度正确处理
-- [ ] 数字准确，与 `git log` 一致
-- [ ] 排序功能正常
-
----
-
-### F4：详细信息（`hss info <skill-name>`）
-
-**行为**：
-解析指定 Skill 的 `SKILL.md` 前端元数据，结合 Git 历史展示完整信息。
-
-**输出**：
-```
-╔═══════════════════════════════════════════╗
-║  Skill: aws-msp-case-study-writing       ║
-╚═══════════════════════════════════════════╝
-
-📋 Metadata
-  Name:         aws-msp-case-study-writing
-  Description:  Write and refine AWS MSP certification case study content...
-  Version:      1.0.0
-  Author:       Hermes Agent
-  License:      MIT
-  Category:     research
-  Tags:         [aws, msp, case-study, writing, certification]
-  Related:      [aws-msp-checkpoint-prep, pdf-image-text-edit]
-
-📊 Statistics
-  Source:       user-created
-  Created:      2026-04-15 10:22:00
-  Last update:  2026-05-01 18:45:00
-  Creates:      1   Updates: 7   Deletes: 0
-
-📁 Files
-  SKILL.md:     4,523 bytes
-  references/:  3 files (12,400 bytes)
-  templates/:   0 files
-  scripts/:     0 files
-  Total:        4 files, 16,923 bytes
-
-📜 Recent Changes
-  2026-05-01  e4f5g6h  Fix TCO calculation formula
-  2026-04-30  c3d4e5f  Add section about EDP discount handling
-  2026-04-28  b2c3d4e  Update case study template structure
-```
-
-**验收标准**：
-- [ ] YAML frontmatter 解析容错（缺失字段用 `-` 占位）
-- [ ] 文件大小显示人类可读格式（B/KB/MB）
-- [ ] 最近变更列表最多显示 10 条
-
----
-
-### F5：Skill 列表（`hss list`）
+**数据来源**：SQLite。
 
 ```bash
-hss list                           # 全部列表
-hss list --category creative       # 按分类过滤
-hss list --source user             # bundled / user-created 过滤
-hss list --modified                # 仅显示被修改过的 bundled skill
-hss list --sort-by updates         # 按更新次数排序
-```
-
-**输出示例**：
-```
-Name                               Category         Source    Updates
-aws-msp-case-study-writing         research         user           7
-aws-msp-checkpoint-prep            research         user           5
-hermes-api-server-integration      devops           user           3
-humanizer                          creative         bundled(M)     2
-...
+hss stats                          # 全局统计
+hss stats --skill <name>           # 单个 Skill
+hss stats --category <cat>         # 按分类
+hss stats --since 2026-04-01       # 时间范围
+hss stats --top 10                 # Top N
 ```
 
 **验收标准**：
-- [ ] 过滤和排序功能正确
-- [ ] `bundled(M)` 标记只对 hash 变化的内置 Skill 显示
+- [ ] SQL 查询时间 < 50ms
+- [ ] 数字与 `skill_ops.log` 一致（可验证）
 
 ---
 
-### F6：（可选）实时监听（`hss watch`）
+### F4：CLI 详情（`hss info <name>`）
+
+**数据来源**：SKILL.md 正文（实时读取文件系统）+ SQLite（统计）。
+
+**验收标准**：
+- [ ] 读取 `~/.hermes/skills/<cat>/<name>/SKILL.md` 实时解析
+- [ ] 统计数据来自 SQLite
+
+---
+
+### F5：CLI 列表（`hss list`）— 同前，数据源改为 SQLite
+
+---
+
+### F6：实时监听（`hss watch`）
 
 **行为**：
-使用 inotify 监听 `~/.hermes/skills/`，检测到变更后自动运行增量快照。
+使用 inotify / watchdog 监听 `~/.hermes/skills/`，检测到文件变更后：
+1. 防抖（500ms 内多次变更合并为一次处理）
+2. 自动执行增量快照（→ 写日志 → 同步 SQLite）
 
-**适用条件**：
-- Linux 环境（WSL2 支持）
-- `pip install watchdog`
-
-**优先级**：P2（后续迭代）
-
----
-
-## Web Dashboard 页面结构
-
-```
-http://127.0.0.1:8742/
-│
-├── /                              Dashboard 首页
-│   ├── 统计卡片 (Skills / Creates / Updates / Deletes)
-│   ├── 变更趋势图 (折线图: 7天/30天/90天)
-│   ├── Top 10 最活跃 Skills 排名
-│   ├── 分类分布图 (柱状图)
-│   └── 最近变更列表
-│
-├── /skills                        Skill 分类列表页
-│   ├── 搜索框 (名称 / description / tags)
-│   ├── 分类标签筛选
-│   ├── 来源筛选 (bundled / modified / user-created)
-│   └── Skill 卡片列表 → 点击进入详情
-│
-├── /skills/<name>                 Skill 详情页
-│   ├── 📖 文档内容 (SKILL.md 完整渲染)
-│   ├── 📊 变更统计
-│   ├── 📁 文件清单
-│   └── 📜 变更时间线
-│
-└── /api/*                         JSON API (7 个端点)
-```
-
----
-
-## Web Dashboard 功能需求
-
-### 设计理念
-
-CLI 适合脚本/自动化场景，但浏览 Skills、查看趋势、阅读文档时，Web 界面体验远优于终端。Dashboard 定位为**只读可视化层**，数据由 CLI snapshot 引擎生成，Web 服务消费同一份 Git 仓库数据。两者共享 `data/` 目录，互不冲突。
-
-```
-hss snapshot (CLI)     hss serve (Web)
-       │                      │
-       ▼                      ▼
-   data/skills/  ◀──共享──▶  JSON API
-   (Git 仓库)               HTML 前端
-```
-
-**技术选型原则**：
-- 后端：轻量 Web 框架，能提供 RESTful JSON API + 静态文件服务
-- 前端：无构建工具，纯 HTML + CSS + 原生 JS，CDN 引入图表库
-- Markdown 渲染：服务端渲染（Python），前端只负责展示 HTML
-- 图表：轻量级 JS 图表库（CDN），用于趋势和分布图
+**优先级**：提升至 **P1**（日志系统的实时数据入口）
 
 ---
 
 ### F7：Web 服务启动（`hss serve`）
 
-**命令**：
 ```bash
 hss serve                  # 默认 http://127.0.0.1:8742
-hss serve --port 9090      # 自定义端口
-hss serve --host 0.0.0.0   # 允许局域网访问（默认 127.0.0.1）
+hss serve --port 9090
+hss serve --host 0.0.0.0   # ⚠️ 安全警告
 ```
 
-**行为**：
-1. 启动本地 HTTP 服务器
-2. 输出访问地址和 API 端点列表
-3. `Ctrl+C` 优雅关闭
-
-**输出示例**：
-```
-🚀 hss dashboard started at http://127.0.0.1:8742
-   Dashboard:  http://127.0.0.1:8742/
-   Skill List: http://127.0.0.1:8742/skills
-   API:        http://127.0.0.1:8742/api/
-
-   Press Ctrl+C to stop
-```
-
-**验收标准**：
-- [ ] 启动后浏览器可访问 Dashboard
-- [ ] 端口被占用时有友好提示并退出
-- [ ] `Ctrl+C` 无残留进程
+启动时自动初始化 SQLite（如果不存在），无需用户手动操作。
 
 ---
 
@@ -299,56 +170,19 @@ hss serve --host 0.0.0.0   # 允许局域网访问（默认 127.0.0.1）
 
 **路由**：`GET /`
 
-**页面布局**：
+**数据来源**：SQLite 聚合查询 + 操作日志 tail
 
-```
-┌─────────────────────────────────────────────────────┐
-│  🛠️ Hermes Skill Stats                              │
-│  最后更新: 2026-05-02 14:30 | 快照间隔: 30分钟       │
-├──────────┬──────────┬──────────┬────────────────────┤
-│  📦 88    │  ✨ 8     │  🔄 43   │  🗑️ 1             │
-│  Skills  │  Creates │  Updates │  Deletes           │
-│  Total   │  Total   │  Total   │  Total             │
-├──────────┴──────────┴──────────┴────────────────────┤
-│                                                      │
-│  📈 变更趋势 (近30天)                                │
-│  ┌──────────────────────────────────────────────┐   │
-│  │         ▁▃▅▇▆█▅▃▂▁▁▂▄▆█▇▅▃▂▁                  │   │
-│  │  ─── Creates  ─── Updates  ─── Deletes       │   │
-│  └──────────────────────────────────────────────┘   │
-│                                                      │
-│  🏆 Top 10 最活跃 Skills        📊 分类分布         │
-│  ┌──────────────────────┐  ┌──────────────────┐    │
-│  │ 1. aws-msp-...  (7)  │  │ creative    ████  │    │
-│  │ 2. aws-msp-...  (5)  │  │ soft-dev    ███   │    │
-│  │ 3. hermes-api.. (3)  │  │ mlops       ███   │    │
-│  │ ...                   │  │ ...               │    │
-│  └──────────────────────┘  └──────────────────┘    │
-│                                                      │
-│  📋 最近变更 (Latest Commits)                        │
-│  ┌──────────────────────────────────────────────┐   │
-│  │ 2026-05-02  🔄 Updated humanizer             │   │
-│  │ 2026-05-01  ✨ Created new-skill              │   │
-│  │ 2026-04-30  🔄 Updated aws-msp (2 files)     │   │
-│  └──────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────┘
-```
+仪表板组件与数据源对照：
 
-**功能细节**：
+| 组件 | 数据来源 |
+|------|----------|
+| 统计卡片 (Skills/Creates/Updates/Deletes) | SQLite `skills` 表聚合 |
+| 变更趋势图 (折线图 7/30/90天) | SQLite `daily_stats` 表 |
+| Top 10 最活跃 Skills | SQLite `skills` 表按 `update_count DESC` |
+| 分类分布 (柱状图) | SQLite `skills` 表 `GROUP BY category` |
+| 最近变更列表 | `skill_ops.log` tail 最近 20 行 |
 
-| 组件 | 数据来源 | 交互 |
-|------|----------|------|
-| 统计卡片 (4个) | `git log` 全局聚合 | 静态展示 |
-| 变更趋势图 | `git log --since=30.days` 按日聚合 | 折线图，可切换 7天/30天/90天 |
-| Top 10 排名 | `git log` 按 Skill 聚合排序 | 点击名称跳转详情页 |
-| 分类分布 | manifest 中 category 字段 | 柱状图/饼图 |
-| 最近变更 | `git log --max-count=10` | 点击 commit hash 可展开 |
-
-**验收标准**：
-- [ ] 4 个统计卡片数字准确
-- [ ] 趋势图正确反映每日变更次数
-- [ ] 点击 Skill 名称能跳转到 `/skills/<name>`
-- [ ] 页面加载时间 < 2 秒（88 个 Skill 规模）
+**刷新机制**：见 F15。
 
 ---
 
@@ -356,57 +190,9 @@ hss serve --host 0.0.0.0   # 允许局域网访问（默认 127.0.0.1）
 
 **路由**：`GET /skills`
 
-**页面布局**：
+**数据来源**：首次加载从 SQLite 全量拉取，后续前端的搜索/筛选/排序在前端完成。
 
-```
-┌─────────────────────────────────────────────────────┐
-│  📚 Skills Library                     [搜索框...]   │
-│                                                      │
-│  分类: [全部] creative  software-dev  productivity   │
-│       research  mlops  devops  github  ...           │
-│                                                      │
-│  来源: [全部]  内置(未修改)  内置(已修改)  用户自建    │
-│                                                      │
-│  排序: 名称 ↓  更新次数  最后更新                     │
-│                                                      │
-├─────────────────────────────────────────────────────┤
-│  分类: creative (18 skills)                          │
-│                                                      │
-│  ┌─────────────────────────────────────────────┐    │
-│  │ 📄 architecture-diagram                     │    │
-│  │    Dark-themed SVG architecture/cloud...     │    │
-│  │    bundled(M) · 2 updates · 2026-04-28      │    │
-│  │    Tags: architecture, svg, diagram         │    │
-│  ├─────────────────────────────────────────────┤    │
-│  │ 📄 ascii-art                                │    │
-│  │    ASCII art: pyfiglet, cowsay, boxes...     │    │
-│  │    bundled · 0 updates · never modified      │    │
-│  │    Tags: ascii, art, terminal               │    │
-│  ├─────────────────────────────────────────────┤    │
-│  │ ...                                          │    │
-│  └─────────────────────────────────────────────┘    │
-└─────────────────────────────────────────────────────┘
-```
-
-**每项 Skill 卡片信息**：
-- Skill 名称（可点击进入详情）
-- Description 摘要（截断到 120 字符）
-- 来源标记：`bundled` / `bundled(M)=已修改` / `user-created`
-- 统计概要：更新次数、最后更新时间
-- Tags 标签
-
-**交互功能**：
-- 🔍 搜索框：输入关键字实时过滤（匹配名称 + description + tags）
-- 分类标签切换：点选分类立即过滤
-- 来源过滤：三个单选按钮
-- 排序切换：名称 / 更新次数 / 最后更新时间
-- 全部在前端完成，无需请求后端
-
-**验收标准**：
-- [ ] 分类过滤即时响应（< 100ms）
-- [ ] 搜索至少匹配名称和 description
-- [ ] 点击 Skill 名称进入详情页
-- [ ] 来源标记准确（bundled / bundled(M) / user-created）
+**验收标准**：分类过滤 < 100ms，搜索匹配名称 + description + tags
 
 ---
 
@@ -414,245 +200,514 @@ hss serve --host 0.0.0.0   # 允许局域网访问（默认 127.0.0.1）
 
 **路由**：`GET /skills/<name>`
 
-**页面布局**：
+四大板块数据来源：
 
-```
-┌─────────────────────────────────────────────────────┐
-│  ← 返回列表          Skill 详情                      │
-│                                                      │
-│  ┌──────────────────────────────────────────────┐   │
-│  │                                              │   │
-│  │  📄 aws-msp-case-study-writing               │   │
-│  │  Write and refine AWS MSP certification...   │   │
-│  │                                              │   │
-│  │  ┌─────────┐ ┌─────────┐ ┌────────┐ ┌─────┐ │   │
-│  │  │research │ │  v1.0.0 │ │ 7次更新│ │用户 │ │   │
-│  │  │  分类   │ │  版本   │ │  修改  │ │自建 │ │   │
-│  │  └─────────┘ └─────────┘ └────────┘ └─────┘ │   │
-│  │                                              │   │
-│  │  🏷️ Tags: aws  msp  case-study  writing     │   │
-│  │  🔗 Related: aws-msp-checkpoint-prep         │   │
-│  │                                              │   │
-├──┼──────────────────────────────────────────────┼───┤
-│  │                                              │   │
-│  │  📖 文档内容 (SKILL.md)                      │   │
-│  │  ┌──────────────────────────────────────┐   │   │
-│  │  │                                      │   │   │
-│  │  │  # AWS MSP Case Study Writing        │   │   │
-│  │  │                                      │   │   │
-│  │  │  ## Overview                         │   │   │
-│  │  │  This skill helps write and refine   │   │   │
-│  │  │  AWS MSP certification case study... │   │   │
-│  │  │                                      │   │   │
-│  │  │  ## When to Use                      │   │   │
-│  │  │  - Writing new case studies          │   │   │
-│  │  │  - Refining existing content         │   │   │
-│  │  │  - ...                               │   │   │
-│  │  │                                      │   │   │
-│  │  │  ## Common Pitfalls                  │   │   │
-│  │  │  1. ...                              │   │   │
-│  │  │                                      │   │   │
-│  │  └──────────────────────────────────────┘   │   │
-│  │                                              │   │
-├──┼──────────────────────────────────────────────┼───┤
-│  │                                              │   │
-│  │  📊 变更统计                                 │   │
-│  │  ┌──────────────────────────────────────┐   │   │
-│  │  │  Created:  2026-04-15                │   │   │
-│  │  │  Updated:  7 times                   │   │   │
-│  │  │  Deleted:  0 times                   │   │   │
-│  │  │  Last:     2026-05-01 18:45          │   │   │
-│  │  └──────────────────────────────────────┘   │   │
-│  │                                              │   │
-│  │  📁 文件清单                                 │   │
-│  │  ┌──────────────────────────────────────┐   │   │
-│  │  │  SKILL.md ............ 4,523 bytes    │   │   │
-│  │  │  references/guide.md . 8,200 bytes    │   │   │
-│  │  │  references/api.md ... 4,200 bytes    │   │   │
-│  │  │  Total: 3 files, 16,923 bytes         │   │   │
-│  │  └──────────────────────────────────────┘   │   │
-│  │                                              │   │
-│  │  📜 变更时间线                                │   │
-│  │  ┌──────────────────────────────────────┐   │   │
-│  │  │  ● 2026-05-01  Fix TCO formula       │   │   │
-│  │  │  │                                    │   │   │
-│  │  │  ● 2026-04-30  Add EDP discount      │   │   │
-│  │  │  │                                    │   │   │
-│  │  │  ● 2026-04-28  Update template       │   │   │
-│  │  │  │                                    │   │   │
-│  │  │  ○ 2026-04-15  Initial creation      │   │   │
-│  │  └──────────────────────────────────────┘   │   │
-│  │                                              │   │
-└──┴──────────────────────────────────────────────┴───┘
-```
+| 板块 | 数据来源 | 读取方式 |
+|------|----------|----------|
+| 📖 文档内容 (SKILL.md) | `~/.hermes/skills/<cat>/<name>/SKILL.md` | **实时文件系统读取** |
+| 📊 变更统计 | SQLite `skills` 表 | SQL 查询 |
+| 📁 文件清单 | `~/.hermes/skills/<cat>/<name>/` 目录扫描 | **实时文件系统读取** |
+| 📜 变更时间线 | `skill_ops.log` grep 该 skill | 日志过滤 |
 
-**四大板块说明**：
-
-#### 板块 1：文档内容（最重要）
-
-这是详情页的核心价值所在。将 `SKILL.md` 的 body 内容（去掉 frontmatter）完整渲染为 HTML：
-
-- **Markdown → HTML**：支持标题、列表、代码块、表格、链接等标准 Markdown 语法
-- **代码高亮**：代码块带语法高亮（Python / bash / yaml 等）
-- **内部链接处理**：`references/` 和 `scripts/` 等相对路径链接需正确解析
-- **目录导航（可选）**：如果 SKILL.md 包含 `##` 标题，自动生成右侧目录锚点
-
-#### 板块 2：变更统计
-
-展示该 Skill 的生命周期数据，数据来自 `git log`。
-
-#### 板块 3：文件清单
-
-列出 Skill 目录下的所有文件及其大小，按文件名排序。点击文件名可查看内容（纯文本文件直接展示，二进制文件提示下载）。
-
-#### 板块 4：变更时间线
-
-按时间倒序展示该 Skill 的所有 commit，用竖线连接形成时间线。点击 commit hash 可跳转到对应的 git commit diff（可选）。
-
-**验收标准**：
-- [ ] SKILL.md 正文完整渲染为 HTML，格式正确
-- [ ] 代码块带语法高亮
-- [ ] 变更统计数字准确
-- [ ] 文件清单显示所有附属文件
-- [ ] 时间线至少显示 10 条最近记录
-- [ ] 不存在的 Skill 返回 404 页面
+**关键设计决策**：文档内容和文件清单不走 SQLite 缓存，始终实时读取最新文件。这保证用户打开详情页看到的是当前 Skill 的实际内容，无缓存延迟。
 
 ---
 
 ### F11：JSON API
 
-**设计原则**：API 与页面共享同一数据源。API 也可用于外部脚本/自动化。
+| 端点 | 数据源 | 说明 |
+|------|--------|------|
+| `/api/stats` | SQLite | 全局统计 |
+| `/api/skills` | SQLite | Skill 列表 |
+| `/api/skills/<name>` | SQLite + 文件系统 | Skill 详情 |
+| `/api/skills/<name>/content` | 文件系统 | SKILL.md 渲染 HTML |
+| `/api/skills/<name>/file/<path>` | 文件系统 | 附属文件内容 |
+| `/api/trends` | SQLite `daily_stats` | 趋势数据 |
+| `/api/events` | `skill_ops.log` | 操作事件流 |
+| `/api/config` | 配置文件 | 当前配置（轮询间隔等） |
 
-| 端点 | 方法 | 说明 | 参数 |
-|------|------|------|------|
-| `/api/stats` | GET | 全局统计摘要 | `?since=YYYY-MM-DD` |
-| `/api/skills` | GET | Skill 列表 | `?category=X&source=X&sort=X&search=X` |
-| `/api/skills/<name>` | GET | 单个 Skill 详情（含 stats + 文件列表） | — |
-| `/api/skills/<name>/content` | GET | SKILL.md 渲染后的 HTML | — |
-| `/api/skills/<name>/file/<path>` | GET | 单个附属文件原始内容 | — |
-| `/api/trends` | GET | 趋势数据 | `?days=30` |
-| `/api/commits` | GET | Git commit 列表 | `?skill=X&limit=20` |
+---
 
-**响应格式**：统一 JSON 包装
+### F12：操作日志系统（核心新增）
+
+**设计原则**：日志是系统的事件源头（Event Source），所有下游消费方（SQLite、Dashboard）都从日志派生。
+
+#### 日志格式（JSONL）
 
 ```json
-{
-  "ok": true,
-  "data": { ... },
-  "error": null  // 或错误信息字符串
-}
+{"ts":"2026-05-02T14:30:00.123Z","op":"create","skill":"my-skill","category":"productivity","source":"user-created","files":4,"size_bytes":12400}
+{"ts":"2026-05-02T14:35:00.456Z","op":"update","skill":"humanizer","category":"creative","changed_files":["SKILL.md"],"diff_bytes":340}
+{"ts":"2026-05-02T14:40:00.789Z","op":"delete","skill":"old-skill","category":"devops"}
+{"ts":"2026-05-02T14:45:00.000Z","op":"rename","skill":"new-name","old_name":"old-name","category":"research"}
+{"ts":"2026-05-02T14:50:00.000Z","op":"init","skill":"ascii-art","category":"creative","source":"bundled","hash":"6eed9eb0c..."}
 ```
 
+**字段说明**：
+
+| 字段 | 类型 | 说明 | 哪些 op 有 |
+|------|------|------|------------|
+| `ts` | ISO8601 | 事件时间 | 全部 |
+| `op` | enum | `create` / `update` / `delete` / `rename` / `init` | 全部 |
+| `skill` | string | Skill 名称 | 全部 |
+| `category` | string | 分类 | 全部 |
+| `source` | string | `bundled` / `bundled(modified)` / `user-created` | create / init |
+| `old_name` | string | 旧名称 | rename |
+| `changed_files` | [string] | 变更的文件列表 | update |
+| `files` | int | 文件数 | create |
+| `size_bytes` | int | 总大小 | create |
+| `diff_bytes` | int | 变更字节数 | update |
+
+**日志写入**：
+- 所有写入操作由 `hss snapshot` 和 `hss watch` 触发
+- 使用文件锁（`fcntl.flock`）保证并发安全
+- 每次写入立即 `fsync` 到磁盘
+
+**日志路径**：`~/.hermes/logs/skill_ops.log`（默认，可配置）
+
 **验收标准**：
-- [ ] 所有端点返回正确 JSON
-- [ ] 404 等错误情况有合适的错误响应
-- [ ] API 响应时间 < 200ms（单 Skill 查询 < 50ms）
+- [ ] JSONL 格式规范，每行独立合法 JSON
+- [ ] 并发写入不会产生交错行
+- [ ] 单条记录 < 500 字节
+- [ ] 88 个 Skill 的 init 基线 < 50KB
+
+---
+
+### F13：日志生命周期策略（核心新增）
+
+**配置项**（`config.yaml`）：
+
+```yaml
+log:
+  path: "~/.hermes/logs/skill_ops.log"   # 日志文件路径
+  max_size_mb: 10                         # 单文件最大大小
+  max_files: 5                            # 保留的轮转文件数
+  retention_days: 90                      # 日志保留天数（0=永久）
+```
+
+**轮转策略**（size-based rotation）：
+
+```
+当前文件: skill_ops.log
+轮转文件: skill_ops.log.1  (最新轮转)
+          skill_ops.log.2
+          skill_ops.log.3
+          skill_ops.log.4
+          skill_ops.log.5  (最旧轮转，超出 max_files 自动删除)
+```
+
+**轮转流程**：
+1. `skill_ops.log` 达到 `max_size_mb` → 轮转
+2. 重命名 `.log.N` → `.log.N+1`（从高到低）
+3. `.log.5` 被覆盖/删除（如果 max_files=5）
+4. 创建新 `skill_ops.log` 继续写入
+
+**保留策略**（retention-based cleanup，在 `hss db-sync` 时触发）：
+- 扫描所有日志文件（含轮转文件）
+- 删除 `ts < now - retention_days` 的记录（重写文件）
+- `retention_days=0` 表示永不过期
+
+**SQLite 同步不受影响**：日志轮转/清理是在 SQLite 已同步之后进行的，历史统计数据在 SQLite 中已保留。
+
+**验收标准**：
+- [ ] size-based rotation 正确触发（模拟大文件写入）
+- [ ] 超出 max_files 的旧文件正确删除
+- [ ] retention 清理后有效记录不丢失（SQLite 已验证有对应数据）
+- [ ] 轮转过程中写入不中断
+
+---
+
+### F14：SQLite 统计存储（核心新增）
+
+**设计原则**：SQLite 存储预聚合统计，Web Dashboard 和 CLI 统一查询。
+
+**存储位置**：`data/stats.db`（由 Git 追踪，方便统计历史版本回溯）
+
+**Schema**：
+
+```sql
+-- Skill 主表
+CREATE TABLE IF NOT EXISTS skills (
+    name        TEXT PRIMARY KEY,
+    category    TEXT NOT NULL,
+    source      TEXT NOT NULL,       -- bundled | bundled(modified) | user-created
+    description TEXT,
+    version     TEXT,
+    author      TEXT,
+    tags        TEXT,                -- JSON array: '["tag1","tag2"]'
+    related     TEXT,                -- JSON array: '["skill-a","skill-b"]'
+    file_count  INTEGER DEFAULT 0,
+    total_size  INTEGER DEFAULT 0,   -- bytes
+    first_seen  TEXT,                -- ISO8601
+    last_seen   TEXT,                -- ISO8601
+    create_count INTEGER DEFAULT 0,
+    update_count INTEGER DEFAULT 0,
+    delete_count INTEGER DEFAULT 0,
+    is_active   INTEGER DEFAULT 1    -- 0=已删除
+);
+
+-- 每日统计（趋势图数据源）
+CREATE TABLE IF NOT EXISTS daily_stats (
+    date        TEXT,                -- YYYY-MM-DD
+    skill_name  TEXT,
+    creates     INTEGER DEFAULT 0,
+    updates     INTEGER DEFAULT 0,
+    deletes     INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name)
+);
+
+-- 日志消费游标（增量同步用）
+CREATE TABLE IF NOT EXISTS _sync_cursor (
+    id          INTEGER PRIMARY KEY DEFAULT 1,
+    log_file    TEXT,                -- 当前消费的日志文件名
+    last_offset INTEGER,            -- 上次消费到的字节偏移
+    last_ts     TEXT                 -- 上次消费到的时间戳
+);
+```
+
+**数据同步**（`hss db-sync`）：
+1. 读取 `_sync_cursor` 获得上次消费位置
+2. 从 `skill_ops.log`（及轮转文件）的 `last_offset` 处开始读取
+3. 解析 JSONL 事件，逐个应用到 SQLite：
+   - `create` → INSERT 到 `skills` 表 + `daily_stats` +1
+   - `update` → UPDATE `skills` 表 + `daily_stats` +1
+   - `delete` → 标记 `is_active=0` + `daily_stats` +1
+   - `rename` → UPDATE `skills.name`
+4. 更新 `_sync_cursor`
+
+**触发时机**：
+- `hss snapshot` 后自动调用
+- `hss watch` 检测到变更后自动调用
+- `hss db-sync` 手动调用
+- `hss serve` 启动时自动同步一次
+
+**验收标准**：
+- [ ] 增量同步幂等（重复执行不产生重复数据）
+- [ ] Schema 自动创建（首次运行无需手动建表）
+- [ ] 单次同步 100 条事件 < 100ms
+- [ ] 全量重建（从日志第 0 行开始）正确
+
+---
+
+### F15：实时数据刷新（核心新增）
+
+**设计原则**：Web 前端通过定时轮询 API 获取最新数据，无需 WebSocket。
+
+**刷新架构**：
+
+```
+浏览器 (Dashboard)
+    │
+    │  setInterval(interval_seconds * 1000)
+    ▼
+GET /api/stats  ──▶ SQLite ──▶ 返回 JSON
+GET /api/events?since=<last_ts> ──▶ 读取 log tail ──▶ 返回新事件
+```
+
+**配置**（`config.yaml`）：
+
+```yaml
+polling:
+  interval_seconds: 30       # 轮询间隔（前端自动刷新）
+  dashboard_auto_refresh: true  # 是否开启自动刷新
+```
+
+**前端实现**：
+- 页面加载时首次拉取全量数据
+- `setInterval` 定时（默认 30 秒）拉取增量
+- 拉取到新数据时平滑更新图表（Chart.js `update()` 而非重建）
+- 页面顶部显示「上次刷新: HH:MM:SS」和倒计时进度条
+- 用户可以手动点击刷新按钮立即拉取
+
+**API 性能要求**：
+- `/api/stats`：SQL 聚合查询，< 50ms
+- `/api/events?since=...`：tail 日志文件，< 10ms
+
+**验收标准**：
+- [ ] 自动刷新间隔可配置
+- [ ] 无新数据时不闪烁、不重建 DOM
+- [ ] 手动刷新按钮即时响应
+- [ ] 连续 3 次刷新失败时显示警告横幅
+
+---
+
+### F16：UI 设计规范（核心新增）
+
+**整体定位**：简约、大气、科技风。深色主题为主，信息层级清晰。
+
+> 这就是赫菲斯托斯的圣所。他站在那里——不是为了向别人夸耀，而是为了在他自己的造物中辨认出意义。每一件工具、每一行代码、每一次修改，都是锻造的痕迹。他不看别人怎么评价。他只需要看清楚自己做了什么——然后在这片数据中，找到下一次锻造的方向。
+
+#### 色彩体系
+
+```
+背景层:
+  页面底色:        #0a0e17  (深空蓝黑)
+  卡片底色:        #111827  (深灰蓝)
+  卡片悬浮:        #1a2332  (微亮)
+  边框:           #1e2d3d  (暗蓝灰)
+
+文字层:
+  主文字:          #e2e8f0  (浅灰白)
+  次文字:          #94a3b8  (灰蓝)
+  弱文字:          #64748b  (暗灰)
+
+品牌色:
+  主色调:          #06b6d4  (青色 cyan-500)
+  主色调深:        #0891b2  (cyan-600)
+  强调色:          #f59e0b  (琥珀 amber-500)
+  成功:           #10b981  (emerald-500)
+  警告:           #f59e0b  (amber-500)
+  危险:           #ef4444  (red-500)
+
+图表色板（4 条线）:
+  创建:            #10b981  (绿)
+  更新:            #06b6d4  (青)
+  删除:            #ef4444  (红)
+  重命名:          #f59e0b  (琥珀)
+```
+
+#### 排版
+
+```css
+font-family:
+  标题: 'Inter', system-ui, sans-serif
+  正文: 'Inter', system-ui, sans-serif
+  代码: 'JetBrains Mono', 'Consolas', monospace
+
+字号层级:
+  h1: 28px / 700
+  h2: 20px / 600
+  h3: 16px / 600
+  body: 14px / 400
+  caption: 12px / 400
+  mono: 13px / 500
+
+行高: 1.6 (正文), 1.3 (标题)
+```
+
+#### 布局系统
+
+- 最大宽度 `1280px`，居中
+- 两侧留白 `24px`（小屏 `16px`）
+- 卡片间距 `16px`
+- 圆角统一 `8px`（卡片）、`4px`（按钮/标签）
+
+#### 视觉元素
+
+**卡片（Card）**：
+- 半透明边框 `1px solid rgba(6, 182, 212, 0.08)`（青色微弱发光）
+- 背景 `#111827`
+- `backdrop-filter: blur(12px)` 轻微玻璃效果
+- hover 时边框亮度提升至 `0.15`
+
+**统计卡片（Stat Card）**：
+- 大号数字（`font-size: 36px`, `font-weight: 700`）
+- 对应颜色的微光阴影：`box-shadow: 0 0 20px rgba(6, 182, 212, 0.1)`
+- 标签文字在数字下方，`font-size: 13px`, 颜色 `#94a3b8`
+- 左侧小图标（emoji 或 SVG）
+
+**时间线（Timeline）**：
+- 竖线 `1px solid #1e2d3d`
+- 节点圆圈 `8px`，当前事件填充青色，历史事件空心
+- 事件间距 `24px`
+- `op` 类型对应色点
+
+**标签（Tag）**：
+- 圆角胶囊形 `border-radius: 12px`
+- 背景 `rgba(6, 182, 212, 0.1)`，文字 `#06b6d4`
+- `font-size: 11px`, 内边距 `2px 10px`
+
+**代码块**：
+- 背景 `#0d1117`（GitHub Dark）
+- 圆角 `6px`，内边距 `16px`
+- 语法高亮：highlight.js 主题 `atom-one-dark`
+
+**导航栏**：
+- 顶部固定，高度 `56px`
+- 背景 `rgba(10, 14, 23, 0.85)` + `backdrop-filter: blur(8px)`
+- 底部 `1px solid #1e2d3d`
+- 左侧 Logo + 右侧导航链接
+
+#### Dashboard 布局
+
+```
+┌──────────────────────────────────────────────────┐
+│ [导航栏: Logo | Dashboard | Skills | 刷新按钮]    │
+├──────────┬──────────┬──────────┬─────────────────┤
+│  Skills  │ Creates  │ Updates  │   Deletes       │  ← 统计卡片行
+│   88     │    8     │   43     │     1           │
+├──────────┴──────────┴──────────┴─────────────────┤
+│                                                    │
+│  📈 变更趋势                        [7天|30天|90天] │
+│  ┌────────────────────────────────────────────┐   │
+│  │        折线图 (Chart.js)                    │   │
+│  └────────────────────────────────────────────┘   │
+│                                                    │
+│  🏆 Top 活跃 Skills    │  📊 分类分布             │
+│  ┌──────────────────┐  │  ┌──────────────────┐   │
+│  │ Skill 名称  (次数) │  │  │ 柱状图            │   │
+│  └──────────────────┘  │  └──────────────────┘   │
+│                                                    │
+│  📋 最近事件                                       │
+│  ┌────────────────────────────────────────────┐   │
+│  │ ● 14:40  Deleted  old-skill    [devops]     │   │
+│  │ ● 14:35  Updated  humanizer    [creative]   │   │
+│  │ ● 14:30  Created  my-skill     [productivity]│   │
+│  └────────────────────────────────────────────┘   │
+│                                                    │
+│  上次刷新: 14:45:30  [倒计时进度条 ████░░ 22s]    │
+└──────────────────────────────────────────────────┘
+```
+
+#### Skill 详情页布局
+
+---
+
+|  📖 文档内容 (60%)              |  📊 统计卡片            |
+|                                |  📁 文件清单            |
+|  (SKILL.md 完整 Markdown       |  📜 变更时间线          |
+|   渲染，带代码高亮)             |                         |
+|                                |                         |
+|                                |                         |
+
+---
+
+#### 技术实现
+
+- **CSS**：纯 CSS3，使用 CSS 变量管理色彩体系
+- **无预处理器**：不引入 Less/Sass/PostCSS
+- **无 JS 框架**：原生 JS + Fetch API + Chart.js (CDN)
+- **highlight.js**：CDN 引入，主题 `atom-one-dark`
+- **Chart.js**：CDN 引入，v4.x
+- **字体**：Google Fonts CDN（Inter + JetBrains Mono）
+
+**验收标准**：
+- [ ] 深色主题，颜色体系一致
+- [ ] 卡片有半透明边框和微光效果
+- [ ] 响应式布局（1280px 以下自适应）
+- [ ] 代码块语法高亮正确
+- [ ] 页面无 jank（60fps 滚动）
 
 ---
 
 ## 非功能需求
 
 ### N1：性能
-| 操作 | CLI | Web |
-|------|-----|-----|
-| 初始快照（88 个 Skill，~800 个文件） | < 2 秒 | — |
-| 增量快照（无变更检测） | < 0.5 秒 | — |
-| `hss stats` / `hss info` | < 0.5 秒 | — |
-| Dashboard 页面加载 | — | < 2 秒 |
-| Skill 列表页加载 | — | < 1 秒 |
-| Skill 详情页加载（含 Markdown 渲染） | — | < 1 秒 |
-| API 单次查询 | — | < 200ms |
+
+| 操作 | 目标 |
+|------|------|
+| 初始快照（88 Skill, ~800 文件） | < 2s |
+| 增量快照（无变更） | < 0.5s |
+| 日志写入（单条） | < 1ms |
+| SQLite 增量同步（100 条事件） | < 100ms |
+| Dashboard 页面加载 | < 2s |
+| Skill 详情页加载（含 MD 渲染） | < 1s |
+| API 单次查询 | < 50ms |
+| 日志 tail（最近 20 条） | < 10ms |
 
 ### N2：可靠性
-- 文件操作异常（权限不足、磁盘满）有友好错误提示
-- SKILL.md YAML 解析错误不中断整体流程
-- Git 操作失败有重试和回滚机制
-- Web 服务崩溃不影响 CLI 命令（两个入口独立）
+
+- 日志写入使用 `fcntl.flock` 防止并发交错
+- SQLite WAL 模式，支持读并发
+- `hss snapshot` 和 `hss watch` 共享同一把文件锁
+- 日志轮转与写入互斥
 
 ### N3：兼容性
+
 - Python 3.10+
-- Linux（WSL2 已验证）/ macOS
+- Linux (WSL2) / macOS
+- 浏览器：Chrome / Firefox / Edge 最新版
 - 不依赖 Hermes Agent 运行状态
-- Web Dashboard 兼容 Chrome / Firefox / Edge 最新版（不兼容 IE）
 
 ### N4：可维护性
-- CLI 核心逻辑：~500 行 Python
-- Web 后端（API + 路由）：~300 行 Python
-- 前端（HTML + CSS + JS）：~800 行（单页应用，无构建工具）
-- 无外部数据库依赖（纯 Git + 文件系统）
+
+| 模块 | 估算行数 |
+|------|----------|
+| CLI 入口 + 路由 | ~100 |
+| 日志系统 | ~120 |
+| SQLite 存储 | ~150 |
+| 快照引擎 | ~180 |
+| 统计引擎 | ~80 |
+| Web API 路由 | ~150 |
+| 前端 HTML/CSS/JS | ~1000 |
 
 ### N5：安全性
-- Web 服务默认绑定 127.0.0.1（仅本机可访问）
-- 不涉及用户认证（单人使用）
+
+- 默认绑定 `127.0.0.1`
+- `--host 0.0.0.0` 时控制台打印安全警告
 - 不执行用户提交的代码
-- `--host 0.0.0.0` 时提示安全警告
 
 ### N6：依赖策略
+
 ```
-核心依赖（必须）：
-  - Python 标准库 (argparse, subprocess, pathlib, hashlib, json, http.server, ...)
+核心（必须）:
+  Python 标准库
+  - sqlite3 (内置)              SQLite 操作
+  - json, hashlib, pathlib      日志/哈希/路径
+  - fcntl                       文件锁
+  - argparse, http.server        CLI/Web 基础
 
-Web 后端（必须，选其一）：
-  方案 A: FastAPI + uvicorn + python-markdown + Pygments      ← 推荐
-  方案 B: Flask + python-markdown + Pygments                   ← 备选
-  方案 C: 纯标准库 http.server + 手写 Markdown 解析器          ← 不推荐（工作量大）
+Web 后端（pip install）:
+  - fastapi + uvicorn            Web 框架
+  - python-markdown             SKILL.md → HTML
+  - Pygments                    代码语法高亮
+  - PyYAML                      配置文件解析
 
-前端（CDN 引入，无安装依赖）：
-  - Chart.js (图表) — 约 80KB gzipped
-  - highlight.js (代码高亮) — 约 25KB gzipped
+前端（CDN 引入，无需安装）:
+  - Chart.js v4.x               ~80KB gzipped
+  - highlight.js                ~25KB gzipped
+  - Google Fonts (Inter, JetBrains Mono)
 ```
 
 ---
 
 ## 使用场景
 
-### CLI 场景
+### CLI
 
 | 场景 | 命令 |
 |------|------|
-| 首次安装，建立基线 | `hss snapshot --init` |
-| 每次操作 Skill 后记录 | `hss snapshot` |
-| 查看全局变化趋势 | `hss stats` |
-| 查看哪个 Skill 改动最频繁 | `hss stats --top 10` |
-| 查看某个 Skill 的完整档案 | `hss info aws-msp-case-study-writing` |
-| 列出所有用户自建 Skill | `hss list --source user` |
-| 检查哪些内置 Skill 被修改了 | `hss list --modified` |
-| 设置 cron 自动快照 | `*/30 * * * * cd ~/workspace/hermes-skill-stats && hss snapshot` |
+| 首次安装 | `hss snapshot --init` |
+| 手动记录变更 | `hss snapshot` |
+| 开启实时监听 | `hss watch` |
+| 手动同步数据库 | `hss db-sync` |
+| 查看统计 | `hss stats --top 10` |
+| 查看日志 | `hss log --tail 20` |
+| 清理旧日志 | `hss log --cleanup` |
 
-### Web Dashboard 场景
+### Web Dashboard
 
 | 场景 | 操作 |
 |------|------|
-| 查看所有 Skill 的统计仪表板 | 浏览器打开 `http://127.0.0.1:8742` |
-| 按分类浏览 Skill 列表 | 点击导航栏 "Skills" 或分类标签 |
-| 搜索特定 Skill | 在搜索框输入关键字 |
-| 阅读 Skill 的完整文档 | 点击 Skill 名称进入详情页，查看 SKILL.md 渲染内容 |
-| 了解一个 Skill 是什么、怎么用、什么场景 | 详情页 "📖 文档内容" 板块 |
-| 查看变更趋势 | 仪表板趋势图，切换 7/30/90 天 |
-| 查看哪些 Skill 最活跃 | 仪表板 "🏆 Top 10" 排名 |
-| 查看某个 Skill 的修改历史 | 详情页 "📜 变更时间线" |
-| 对外提供数据（脚本/自动化） | 调用 `/api/skills` 等 JSON API |
+| 启动 Dashboard | `hss serve` |
+| 查看仪表板 | 浏览器打开 `http://127.0.0.1:8742` |
+| 阅读 Skill 完整文档 | Skills → 点击名称 → 📖 文档内容 |
+| 了解 Skill 是什么、怎么用 | 详情页上半部，SKILL.md 完整渲染 |
+| 查看变更趋势 | Dashboard 趋势图 |
+| 查看 Top 活跃 Skill | Dashboard 🏆 排名 |
 
 ---
 
 ## 里程碑
 
-| 阶段 | 内容 | 预计产出 |
+| 阶段 | 内容 | 关键产出 |
 |------|------|----------|
-| M1 | 项目骨架 + FEASIBILITY + REQUIREMENTS + DESIGN | ✅ 已完成 |
-| M2 | CLI 核心引擎：snapshot + manifest 解析 | `src/snapshot.py` + `src/manifest.py` + `src/git.py` |
-| M3 | CLI 命令：stats + info + list | `src/stats.py` + `src/info.py` + `src/cli.py` |
-| M4 | Web 后端：API 路由 + Markdown 渲染 | `src/server.py` + `src/api.py` |
-| M5 | Web 前端：Dashboard + Skill列表 + Skill详情 | `templates/*.html` + `static/*.css` + `static/*.js` |
-| M6 | 集成测试 + watch 模式 + cron 模板 | v1.0.0 发布 |
+| M1 | 项目骨架 + 三份设计文档 | ✅ 已完成 |
+| M2 | 日志系统 + 配置系统 + SQLite Schema | `src/log.py`, `src/config.py`, `src/db.py` |
+| M3 | 快照引擎（集成日志写入 + SQLite 同步） | `src/snapshot.py`, `src/diff.py` |
+| M4 | CLI 命令（stats/info/list/log） | `src/cli.py`, `src/stats.py`, `src/info.py` |
+| M5 | Web 后端（FastAPI + API 路由 + Markdown 渲染） | `src/server.py`, `src/api.py` |
+| M6 | Web 前端（Dashboard + 列表 + 详情 + 实时刷新） | `templates/`, `static/` |
+| M7 | 实时监听 + 集成测试 | `src/watcher.py`, v1.0.0 |
 
-### 技术方案待决策
+### 技术决策（已确定）
 
-在进入 M2 之前需要确定以下技术选型：
-
-| 决策项 | 选项 | 推荐理由 |
-|--------|------|----------|
-| Web 框架 | FastAPI vs Flask | FastAPI：异步支持、自动 OpenAPI 文档、类型验证；Flask：更轻量但需手动处理更多 |
-| Markdown 渲染 | python-markdown + Pygments vs mistune | python-markdown 生态成熟，Pygments 语法高亮效果好 |
-| 图表库 | Chart.js vs ECharts | Chart.js 更轻量（80KB），API 简洁；ECharts 功能更丰富但更大 |
-| 前端架构 | 多页 SSR (Jinja2) vs SPA (原生 JS) | 多页 SSR：更简单，SEO 友好；SPA：交互更流畅但增加复杂度
+| 决策项 | 选择 | 理由 |
+|--------|------|------|
+| Web 框架 | **FastAPI + uvicorn** | 异步、自动 API 文档、类型安全 |
+| Markdown 渲染 | **python-markdown + Pygments** | 生态成熟 |
+| 图表库 | **Chart.js v4** | 轻量、API 简洁 |
+| 前端架构 | **多页 SSR (Jinja2)** | 简单、无构建工具 |
+| 数据存储 | **SQLite (WAL)** | 零配置、读并发 |
+| 事件日志 | **JSONL + fcntl 文件锁** | 人类可读、易处理、并发安全 |
+| CSS | **纯 CSS3 + 变量** | 零构建、高可维护 |
+| 实时方案 | **轮询 (setInterval)** | 简单可靠，单人使用无需 WebSocket |

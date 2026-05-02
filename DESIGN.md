@@ -1,124 +1,570 @@
 # Hermes Skill Stats — 架构设计
 
+---
+
 ## 1. 总体架构
 
 ```
-┌─────────────────────────────────────────────────────┐
-│                    用户 (CLI)                         │
-│   hss snapshot | hss stats | hss info | hss list    │
-└──────────┬──────────────────────────────────────────┘
-           │
-┌──────────▼──────────────────────────────────────────┐
-│                   src/cli.py                          │
-│             (argparse 命令路由)                        │
-└──┬──────────┬──────────┬──────────┬─────────────────┘
-   │          │          │          │
-   ▼          ▼          ▼          ▼
-┌──────┐ ┌──────┐ ┌──────┐ ┌──────────┐
-│snap- │ │stats │ │info  │ │manifest  │
-│shot  │ │      │ │      │ │          │
-└──┬───┘ └──┬───┘ └──┬───┘ └────┬─────┘
-   │        │        │          │
-   ▼        ▼        ▼          ▼
-┌──────────────────────────────────────┐
-│             src/git.py               │
-│     (git log / diff / commit)         │
-└──────────────────────────────────────┘
-          │
-          ▼
-┌──────────────────────────────────────┐
-│           Git Repository              │
-│    data/skills/  (skill 镜像)         │
-│    data/skills_manifest.json         │
-└──────────────────────────────────────┘
-          ▲
-          │  读取
-┌──────────────────────────────────────┐
-│    ~/.hermes/skills/  (源目录)        │
-└──────────────────────────────────────┘
+                          ┌─────────────────────┐
+                          │  ~/.hermes/skills/   │  (源：Hermes Agent skill 目录)
+                          │  88 skills, ~800 文件  │
+                          └──────┬───────┬──────┘
+                                 │       │
+                    (inotify)    │       │  (手动/cron)
+                    hss watch    │       │  hss snapshot
+                         │       │       │
+                         ▼       │       ▼
+                    ┌────────────┴─────────────┐
+                    │      skill_ops.log        │  ← JSONL 操作日志
+                    │   (~/.hermes/logs/)       │      事件源头
+                    │   带轮转 + 保留策略        │
+                    └────────────┬─────────────┘
+                                 │
+                    日志消费     │ 增量同步 (hss db-sync)
+                                 ▼
+                    ┌──────────────────────────┐
+                    │      stats.db (SQLite)     │  ← 预聚合统计
+                    │   (data/stats.db)         │     查询引擎
+                    │   WAL 模式, schema 版本化   │
+                    └────────────┬─────────────┘
+                                 │
+                    查询 (SQL)   │
+                                 ▼
+                    ┌──────────────────────────┐
+                    │   hss serve (FastAPI)      │  ← Web 服务
+                    │   - REST API              │      对外接口
+                    │   - Jinja2 模板渲染        │
+                    │   - Markdown → HTML       │
+                    └────────────┬─────────────┘
+                                 │  HTTP
+                                 ▼
+                    ┌──────────────────────────┐
+                    │   浏览器 Dashboard         │  ← 前端
+                    │   - 轮询 API (定时刷新)     │
+                    │   - Chart.js 图表         │
+                    │   - highlight.js 高亮     │
+                    └──────────────────────────┘
+
+        ┌──────────────────────────────┐
+        │  Git 仓库 (data/skills/)     │  ← 文件版本历史（辅助）
+        │  每次 snapshot 生成 commit    │
+        └──────────────────────────────┘
 ```
 
-**核心原则**：
-- **单向镜像**：`~/.hermes/skills/` → `data/skills/`，只读源、只写目标
-- **Git 是数据库**：不引入 SQLite，所有历史查询走 `git log`
-- **内容哈希驱动**：用 SHA256 而非 mtime 判断文件变更
-- **模块化分层**：每个子命令独立模块，共享 `git.py` 和 `manifest.py`
+**四层数据架构**：
+
+| 层级 | 存储 | 用途 | 读写 |
+|------|------|------|------|
+| L1 源 | `~/.hermes/skills/` | Skill 原始文件 | 只读 |
+| L2 日志 | `skill_ops.log` | 事件记录（不可变） | 只追加 |
+| L3 统计 | `stats.db` (SQLite) | 预聚合查询 | 读写（日志同步） |
+| L4 快照 | `data/skills/` (Git) | 文件版本历史 | 写入（snapshot） |
 
 ---
 
 ## 2. 模块设计
 
-### 2.1 `src/cli.py` — 入口 & 命令路由
+### 2.1 项目文件结构
 
-```python
-# 职责：argparse 定义、子命令分发、--help、错误友好输出
-# 依赖：snapshot, stats, info 模块
-# 约 80 行
-
-def main():
-    parser = argparse.ArgumentParser(prog="hss")
-    sub = parser.add_subparsers(dest="command")
-
-    # hss snapshot [--init]
-    snap = sub.add_parser("snapshot")
-    snap.add_argument("--init", action="store_true")
-
-    # hss stats [--skill X] [--category X] [--since X] [--top N]
-    stat = sub.add_parser("stats")
-    stat.add_argument("--skill")
-    stat.add_argument("--category")
-    stat.add_argument("--since")
-    stat.add_argument("--top", type=int)
-
-    # hss info <skill-name>
-    info = sub.add_parser("info")
-    info.add_argument("name")
-
-    # hss list [--category X] [--source bundled|user] [--modified] [--sort-by X]
-    lst = sub.add_parser("list")
-    lst.add_argument("--category")
-    lst.add_argument("--source")
-    lst.add_argument("--modified", action="store_true")
-    lst.add_argument("--sort-by", default="name")
-
-    args = parser.parse_args()
-    # ... dispatch
 ```
-
-**设计决策**：不使用 Click/Typer 等第三方库，保持零依赖（标准库 only），与 Hermes 自身风格一致。
+hermes-skill-stats/
+│
+├── README.md
+├── FEASIBILITY.md
+├── REQUIREMENTS.md
+├── DESIGN.md                    ← 本文件
+├── pyproject.toml
+├── config.yaml                  # 默认配置文件（可由用户覆盖）
+├── hss_config.example.yaml      # 配置示例模板
+│
+├── src/
+│   ├── __init__.py
+│   ├── cli.py                   # 命令路由 (argparse)
+│   ├── config.py                # 配置加载与验证
+│   ├── log.py                   # 操作日志 (JSONL 读写 + 轮转 + 保留)
+│   ├── db.py                    # SQLite 管理 (schema, 同步, 查询)
+│   ├── snapshot.py              # 快照引擎 (diff + 日志写入 + git)
+│   ├── diff.py                  # 树级哈希 diff
+│   ├── stats.py                 # 统计查询 (CLI 使用)
+│   ├── info.py                  # Skill 详情 (CLI 使用)
+│   ├── server.py                # FastAPI 应用入口
+│   ├── api.py                   # API 路由定义
+│   └── watcher.py               # 文件监听 (inotify/watchdog)
+│
+├── templates/
+│   ├── base.html                # 基础布局 (导航栏、CSS 变量、JS 工具)
+│   ├── dashboard.html           # 仪表板首页
+│   ├── skills.html              # Skill 分类列表
+│   └── skill_detail.html        # Skill 详情页
+│
+├── static/
+│   └── app.css                  # 全局样式
+│
+├── data/                        # ⚠️ Git 追踪
+│   ├── skills/                  # 技能文件镜像
+│   ├── stats.db                 # SQLite 数据库
+│   └── skills_manifest.json
+│
+├── tests/
+│   ├── __init__.py
+│   ├── test_log.py
+│   ├── test_db.py
+│   ├── test_snapshot.py
+│   ├── test_diff.py
+│   ├── test_api.py
+│   └── fixtures/
+│       ├── source/              # 模拟 ~/.hermes/skills/ 结构
+│       └── bundled_manifest.txt
+│
+└── scripts/
+    └── install.sh
+```
 
 ---
 
-### 2.2 `src/snapshot.py` — 快照引擎
+### 2.2 `src/config.py` — 配置管理
+
+**职责**：加载 YAML 配置，验证，提供默认值。
 
 ```python
-# 职责：
-#   1. 扫描 ~/.hermes/skills/ 构建文件树哈希字典
-#   2. 扫描 data/skills/ 构建基线哈希字典
-#   3. 执行树级 diff（新增/修改/删除/可能重命名）
-#   4. 将源拷贝到 data/skills/
-#   5. 生成 commit message
-#   6. 调用 git.commit()
-#   7. 更新 manifest
-# 约 150 行
+from dataclasses import dataclass, field
+from pathlib import Path
+import yaml
 
-def snapshot(init: bool = False) -> SnapshotResult:
-    """执行一次快照。init=True 表示首次基线构建。"""
-    ...
+@dataclass
+class LogConfig:
+    path: str = "~/.hermes/logs/skill_ops.log"
+    max_size_mb: int = 10
+    max_files: int = 5
+    retention_days: int = 90
 
-class SnapshotResult:
-    added: list[str]      # 新增的 skill 名称列表
-    modified: list[str]   # 修改的 skill 名称列表
-    deleted: list[str]    # 删除的 skill 名称列表
-    renamed: list[tuple[str, str]]  # 可能的重命名 (old, new)
-    commit_hash: str | None
+@dataclass
+class PollingConfig:
+    interval_seconds: int = 30
+    dashboard_auto_refresh: bool = True
+
+@dataclass
+class ServerConfig:
+    host: str = "127.0.0.1"
+    port: int = 8742
+
+@dataclass
+class AppConfig:
+    log: LogConfig = field(default_factory=LogConfig)
+    polling: PollingConfig = field(default_factory=PollingConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
+    skills_root: str = "~/.hermes/skills"
+    data_dir: str = "data"
+
+def load_config(path: str = "config.yaml") -> AppConfig:
+    """
+    加载优先级:
+      1. 项目 config.yaml
+      2. ~/.hermes/hss_config.yaml (用户覆盖)
+      3. 代码默认值
+    """
+    cfg = AppConfig()
+    # 1. 项目默认
+    if Path(path).exists():
+        _merge(cfg, yaml.safe_load(Path(path).read_text()))
+    # 2. 用户覆盖
+    user_path = Path("~/.hermes/hss_config.yaml").expanduser()
+    if user_path.exists():
+        _merge(cfg, yaml.safe_load(user_path.read_text()))
+    return cfg
 ```
 
-**关键算法 — 树级 diff**：
+**配置合并规则**：深度合并，用户配置覆盖项目默认，未设置的保持默认。
+
+---
+
+### 2.3 `src/log.py` — 操作日志系统
+
+**职责**：JSONL 日志的写入、轮转、保留、读取。
+
+#### 2.3.1 日志格式
+
+每行一条 JSON，字段定义见 REQUIREMENTS.md §F12。
+
+**严格的字段约束**：
 
 ```python
-def build_tree_hash(root: Path) -> dict[str, str]:
-    """递归遍历目录，返回 {相对路径: SHA256}。"""
+from enum import Enum
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+class OpType(str, Enum):
+    CREATE = "create"
+    UPDATE = "update"
+    DELETE = "delete"
+    RENAME = "rename"
+    INIT   = "init"
+
+@dataclass
+class LogEntry:
+    ts: str          # ISO8601 with milliseconds
+    op: OpType
+    skill: str
+    category: str
+
+    # create / init 专用
+    source: str | None = None
+    files: int | None = None
+    size_bytes: int | None = None
+
+    # update 专用
+    changed_files: list[str] | None = None
+    diff_bytes: int | None = None
+
+    # rename 专用
+    old_name: str | None = None
+
+    def to_json(self) -> str:
+        """序列化为一行 JSON，不含换行符。"""
+        d = {"ts": self.ts, "op": self.op, "skill": self.skill, "category": self.category}
+        for f in ["source", "files", "size_bytes", "changed_files",
+                   "diff_bytes", "old_name"]:
+            v = getattr(self, f)
+            if v is not None:
+                d[f] = v
+        return json.dumps(d, ensure_ascii=False)
+```
+
+#### 2.3.2 核心 API
+
+```python
+class OpsLog:
+    """JSONL 操作日志。"""
+
+    def __init__(self, config: LogConfig):
+        self.path = Path(config.path).expanduser()
+        self.max_size = config.max_size_mb * 1024 * 1024
+        self.max_files = config.max_files
+        self.retention_days = config.retention_days
+        self._lock_fd: int | None = None
+
+    # ── 写入 API ──────────────────────────────
+
+    def write(self, entry: LogEntry) -> None:
+        """追加一条日志。自动轮转检查。"""
+        self._acquire_lock()
+        try:
+            self._rotate_if_needed()
+            self._append(entry.to_json() + "\n")
+        finally:
+            self._release_lock()
+
+    def write_batch(self, entries: list[LogEntry]) -> None:
+        """批量写入（初始基线时使用）。单次加锁。"""
+        self._acquire_lock()
+        try:
+            for e in entries:
+                self._rotate_if_needed()
+                self._append(e.to_json() + "\n")
+        finally:
+            self._release_lock()
+
+    # ── 轮转 API ──────────────────────────────
+
+    def _rotate_if_needed(self) -> None:
+        """size-based rotation。"""
+        if self.path.exists() and self.path.stat().st_size >= self.max_size:
+            self._rotate()
+
+    def _rotate(self) -> None:
+        """
+        轮转逻辑:
+          删除 skill_ops.log.<max_files> (如果存在)
+          skill_ops.log.<N> → skill_ops.log.<N+1> (N 从大到小)
+          skill_ops.log → skill_ops.log.1
+          创建新的空 skill_ops.log
+        """
+        # 删除最旧的
+        oldest = Path(str(self.path) + f".{self.max_files}")
+        oldest.unlink(missing_ok=True)
+
+        # 逐个重命名
+        for n in range(self.max_files - 1, 0, -1):
+            src = Path(str(self.path) + f".{n}")
+            dst = Path(str(self.path) + f".{n + 1}")
+            if src.exists():
+                src.rename(dst)
+
+        # 当前文件 → .1
+        if self.path.exists():
+            self.path.rename(Path(str(self.path) + ".1"))
+
+    # ── 保留策略 API ──────────────────────────
+
+    def cleanup(self) -> int:
+        """删除超过 retention_days 的记录。返回删除行数。"""
+        if self.retention_days <= 0:
+            return 0
+        cutoff = datetime.now(timezone.utc).timestamp() - self.retention_days * 86400
+        deleted = 0
+        for log_file in self._all_log_files():
+            deleted += self._filter_file(log_file, cutoff)
+        return deleted
+
+    # ── 读取 API ──────────────────────────────
+
+    def tail(self, n: int = 20, since: str | None = None) -> list[dict]:
+        """读取最近 n 条日志。since 是 ISO8601 时间戳。"""
+        ...
+
+    def read_from(self, offset: int, log_file: str | None = None) -> tuple[list[dict], int, str]:
+        """从指定偏移量开始读取。返回 (entries, new_offset, current_file)。"""
+        ...
+
+    # ── 内部 ──────────────────────────────────
+
+    def _acquire_lock(self):
+        """fcntl.flock 排他锁。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(self.path) + ".lock")
+        self._lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+
+    def _release_lock(self):
+        if self._lock_fd:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def _append(self, line: str):
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _all_log_files(self) -> list[Path]:
+        """返回所有存在的日志文件（含轮转文件）。"""
+        ...
+```
+
+**并发安全**：
+- `fcntl.flock` 排他锁确保 `hss snapshot` 和 `hss watch` 不会同时写入
+- `fsync` 确保写入落盘后才释放锁
+- 锁文件独立于日志文件（`.lock`），轮转不影响锁
+
+---
+
+### 2.4 `src/db.py` — SQLite 统计存储
+
+**职责**：Schema 管理、增量同步（从日志 → SQLite）、查询。
+
+#### 2.4.1 Schema
+
+```sql
+-- Schema version: 1
+
+CREATE TABLE IF NOT EXISTS skills (
+    name         TEXT PRIMARY KEY,
+    category     TEXT NOT NULL,
+    source       TEXT NOT NULL,
+    description  TEXT,
+    version      TEXT,
+    author       TEXT,
+    tags         TEXT,            -- JSON array
+    related      TEXT,            -- JSON array
+    file_count   INTEGER DEFAULT 0,
+    total_size   INTEGER DEFAULT 0,
+    first_seen   TEXT,
+    last_seen    TEXT,
+    create_count INTEGER DEFAULT 0,
+    update_count INTEGER DEFAULT 0,
+    delete_count INTEGER DEFAULT 0,
+    is_active    INTEGER DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS daily_stats (
+    date       TEXT,              -- YYYY-MM-DD
+    skill_name TEXT,
+    creates    INTEGER DEFAULT 0,
+    updates    INTEGER DEFAULT 0,
+    deletes    INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name)
+);
+
+CREATE TABLE IF NOT EXISTS _sync_cursor (
+    id          INTEGER PRIMARY KEY DEFAULT 1,
+    log_file    TEXT,
+    last_offset INTEGER,
+    last_ts     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
+CREATE INDEX IF NOT EXISTS idx_skills_source ON skills(source);
+CREATE INDEX IF NOT EXISTS idx_skills_update_count ON skills(update_count DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_stats(date);
+```
+
+#### 2.4.2 核心 API
+
+```python
+class StatsDB:
+    """SQLite 统计数据库。"""
+
+    def __init__(self, db_path: str = "data/stats.db"):
+        self.db_path = db_path
+        self._conn: sqlite3.Connection | None = None
+
+    def connect(self) -> sqlite3.Connection:
+        """获取连接（WAL 模式，启用外键）。"""
+        if self._conn is None:
+            self._conn = sqlite3.connect(self.db_path)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.row_factory = sqlite3.Row
+        return self._conn
+
+    def init_schema(self):
+        """建表。幂等。"""
+        with self.connect() as c:
+            c.executescript(SCHEMA_SQL)
+
+    # ── 增量同步 ───────────────────────────────
+
+    def sync_from_log(self, ops_log: OpsLog) -> dict:
+        """
+        从日志增量同步到 SQLite。
+        返回 {"processed": N, "skipped": M}
+        """
+        cursor = self._get_cursor()
+        entries, new_offset, current_file = ops_log.read_from(
+            offset=cursor["last_offset"] or 0,
+            log_file=cursor["log_file"]
+        )
+        if not entries:
+            return {"processed": 0, "skipped": 0}
+
+        processed = 0
+        with self.connect() as c:
+            for entry in entries:
+                self._apply_entry(c, entry)
+                processed += 1
+            self._update_cursor(c, current_file, new_offset, entries[-1]["ts"])
+
+        return {"processed": processed, "skipped": 0}
+
+    def rebuild_from_log(self, ops_log: OpsLog):
+        """全量重建：清空数据库，从日志第 0 行重新消费。"""
+        ...
+
+    # ── 事件应用 ───────────────────────────────
+
+    def _apply_entry(self, c: sqlite3.Connection, entry: dict):
+        """幂等应用单条日志事件。"""
+        op = entry["op"]
+        skill = entry["skill"]
+        ts = entry["ts"]
+        date = ts[:10]  # YYYY-MM-DD
+
+        if op == "init" or op == "create":
+            c.execute("""
+                INSERT OR REPLACE INTO skills
+                    (name, category, source, first_seen, last_seen,
+                     file_count, total_size, is_active, create_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)
+            """, (skill, entry["category"], entry.get("source", ""),
+                  ts, ts, entry.get("files", 0), entry.get("size_bytes", 0)))
+
+        elif op == "update":
+            c.execute("""
+                UPDATE skills SET
+                    last_seen = ?,
+                    update_count = update_count + 1
+                WHERE name = ?
+            """, (ts, skill))
+
+        elif op == "delete":
+            c.execute("""
+                UPDATE skills SET
+                    is_active = 0,
+                    last_seen = ?,
+                    delete_count = delete_count + 1
+                WHERE name = ?
+            """, (ts, skill))
+
+        elif op == "rename":
+            c.execute("""
+                UPDATE skills SET
+                    name = ?,
+                    last_seen = ?
+                WHERE name = ?
+            """, (skill, ts, entry["old_name"]))
+
+        # 更新 daily_stats（UPSERT）
+        field = op if op in ("create", "update", "delete") else "create"
+        c.execute(f"""
+            INSERT INTO daily_stats (date, skill_name, {field}s)
+            VALUES (?, ?, 1)
+            ON CONFLICT(date, skill_name) DO UPDATE SET {field}s = {field}s + 1
+        """, (date, skill))
+
+    # ── 查询 API ───────────────────────────────
+
+    def global_stats(self) -> dict:
+        """返回 {total_skills, total_creates, total_updates, total_deletes}。"""
+        ...
+
+    def top_skills(self, n: int = 10) -> list[dict]:
+        """按 update_count 降序返回 Top N Skill。"""
+        ...
+
+    def category_distribution(self) -> list[dict]:
+        """返回 {category: count}。"""
+        ...
+
+    def trends(self, days: int = 30) -> list[dict]:
+        """返回每日 creates/updates/deletes 时序数据。"""
+        ...
+
+    def skill_detail(self, name: str) -> dict | None:
+        """返回单个 Skill 的统计信息。"""
+        ...
+
+    def skill_list(self, category: str = None, source: str = None,
+                   sort_by: str = "name") -> list[dict]:
+        """返回过滤后的 Skill 列表。"""
+        ...
+
+    # ── 内部 ──────────────────────────────────
+
+    def _get_cursor(self) -> dict:
+        c = self.connect()
+        row = c.execute("SELECT * FROM _sync_cursor WHERE id=1").fetchone()
+        if row is None:
+            return {"last_offset": 0, "last_ts": None, "log_file": "skill_ops.log"}
+        return dict(row)
+
+    def _update_cursor(self, c, log_file, offset, ts):
+        c.execute("""
+            INSERT OR REPLACE INTO _sync_cursor (id, log_file, last_offset, last_ts)
+            VALUES (1, ?, ?, ?)
+        """, (log_file, offset, ts))
+```
+
+**幂等性保证**：
+- `create` 使用 `INSERT OR REPLACE`
+- `update` 使用 `UPDATE ... SET count = count + 1`
+- `daily_stats` 使用 `ON CONFLICT ... DO UPDATE`
+- 重复消费同一条日志不会产生副作用
+
+---
+
+### 2.5 `src/diff.py` — 树级哈希 Diff
+
+```python
+import hashlib
+from pathlib import Path
+
+def tree_hash(root: Path) -> dict[str, str]:
+    """
+    递归遍历目录，计算每个文件的 SHA256。
+    返回 {相对路径: hex_digest}。
+    跳过 .git 目录。
+    """
     result = {}
     for f in root.rglob("*"):
         if f.is_file() and ".git" not in f.parts:
@@ -126,454 +572,636 @@ def build_tree_hash(root: Path) -> dict[str, str]:
             result[str(rel)] = hashlib.sha256(f.read_bytes()).hexdigest()
     return result
 
-def diff_trees(
-    source: dict[str, str],
-    baseline: dict[str, str]
-) -> tuple[set[str], set[str], set[str]]:
-    """返回 (added_keys, modified_keys, deleted_keys)。"""
-    source_keys = set(source)
-    base_keys = set(baseline)
-    added = source_keys - base_keys
-    deleted = base_keys - source_keys
+def diff_trees(source: dict, baseline: dict) -> tuple[set, set, set]:
+    """
+    返回 (added_keys, modified_keys, deleted_keys)。
+    仅比较 content hash，忽略 mtime。
+    """
+    s_keys = set(source)
+    b_keys = set(baseline)
+
+    added = s_keys - b_keys
+    deleted = b_keys - s_keys
     modified = {
-        k for k in source_keys & base_keys
+        k for k in s_keys & b_keys
         if source[k] != baseline[k]
     }
     return added, modified, deleted
-```
 
-**重命名启发式**：
-
-```python
-def detect_renames(
-    deleted_skills: list[str],  # 如 ["old-name"]
-    added_skills: list[str],    # 如 ["new-name"]
-    source_root: Path,
-    threshold: float = 0.8
-) -> list[tuple[str, str]]:
-    """对每对 (deleted, added)，比较 SKILL.md 相似度。"""
-    # 只比较同一分类下的 skill（减少组合爆炸）
-    # 相似度用 difflib.SequenceMatcher
+def group_by_skill(
+    added: set[str], modified: set[str], deleted: set[str]
+) -> dict[str, dict]:
+    """
+    将文件级变更聚合为 skill 级变更。
+    返回 {"skill-name": {"action": "create"|"update"|"delete", "files": [...], ...}}
+    """
     ...
 ```
 
 ---
 
-### 2.3 `src/stats.py` — 统计引擎
+### 2.6 `src/snapshot.py` — 快照引擎
 
 ```python
-# 职责：
-#   1. 解析 git log 提取每个 skill 的操作历史
-#   2. 聚合统计（按 skill / 按分类 / 全局）
-#   3. 表格化输出
-# 约 120 行
+def snapshot(init: bool = False) -> SnapshotResult:
+    """
+    执行一次快照。
+    1. 扫描源目录计算哈希
+    2. 与基线对比
+    3. 写入操作日志（每个变更 skill 一条）
+    4. 同步 SQLite
+    5. 拷贝文件到 data/skills/
+    6. Git commit
+    """
+    # 1. 哈希计算
+    source_hash = tree_hash(Path(skills_root))
+    baseline_hash = tree_hash(Path("data/skills")) if not init else {}
 
-@dataclass
-class SkillStats:
-    name: str
-    category: str
-    source: str           # "bundled" | "bundled(modified)" | "user-created"
-    created_at: datetime | None
-    last_updated: datetime | None
-    creates: int
-    updates: int
-    deletes: int
-    total_commits: int
+    # 2. Diff
+    added, modified, deleted = diff_trees(source_hash, baseline_hash)
+    changes = group_by_skill(added, modified, deleted)
 
-def compute_stats(
-    skill_name: str | None = None,
-    category: str | None = None,
-    since: datetime | None = None,
-) -> list[SkillStats]:
-    ...
+    if not changes:
+        return SnapshotResult(empty=True)
+
+    # 3. 写入操作日志
+    entries = []
+    for skill_name, change in changes.items():
+        entry = _build_log_entry(skill_name, change)
+        entries.append(entry)
+    ops_log.write_batch(entries)
+
+    # 4. 同步 SQLite
+    stats_db.sync_from_log(ops_log)
+
+    # 5. 同步文件
+    _sync_files(source_root=skills_root, target_root=Path("data/skills"),
+                added=added, modified=modified, deleted=deleted)
+
+    # 6. Git commit
+    message = _build_commit_message(changes)
+    git_commit(message)
+
+    return SnapshotResult(changes=changes, entries=len(entries))
 ```
 
-**统计计算算法**：
+**`hss watch` 的防抖机制**：
 
 ```python
-def parse_git_log(skill_path: str) -> list[CommitInfo]:
-    """对 data/skills/<skill>/ 执行 git log --follow --format=..."""
-    # 输出示例：
-    # 2026-05-01T18:45:00|e4f5g6h|Fix TCO formula
-    # 2026-04-30T10:22:00|c3d4e5f|Add section
-    # ...
-    output = git.run([
-        "log", "--follow", "--format=%aI|%h|%s",
-        "--", f"data/skills/{skill_path}/"
-    ])
-    return [CommitInfo.from_line(l) for l in output.splitlines()]
+# src/watcher.py
+import time
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 
-def classify_commits(commits: list[CommitInfo]) -> tuple[int, int, int]:
-    """根据 commit message 分类：创建 / 更新 / 删除。"""
-    creates = sum(1 for c in commits if "Created:" in c.subject)
-    deletes = sum(1 for c in commits if "Deleted:" in c.subject)
-    updates = len(commits) - creates - deletes
-    return creates, updates, deletes
-```
+class DebouncedHandler(FileSystemEventHandler):
+    DEBOUNCE_MS = 500
 
-**表格渲染**：自带 Unicode 边框表格（不使用 tabulate 等第三方库），手动处理 CJK 字符宽度：
+    def __init__(self, callback):
+        self._callback = callback
+        self._timer: threading.Timer | None = None
+        self._pending = set()
 
-```python
-import unicodedata
+    def on_any_event(self, event):
+        self._pending.add(event.src_path)
+        if self._timer:
+            self._timer.cancel()
+        self._timer = threading.Timer(
+            self.DEBOUNCE_MS / 1000,
+            self._fire
+        )
+        self._timer.start()
 
-def display_width(s: str) -> int:
-    """计算字符串的终端显示宽度（CJK 字符占 2 列）。"""
-    w = 0
-    for ch in s:
-        w += 2 if unicodedata.east_asian_width(ch) in "FW" else 1
-    return w
-```
+    def _fire(self):
+        self._callback(self._pending)
+        self._pending.clear()
 
----
-
-### 2.4 `src/info.py` — Skill 详情
-
-```python
-# 职责：
-#   1. 解析 SKILL.md 的 YAML frontmatter
-#   2. 统计文件大小（主文件 + 附属文件）
-#   3. 查询 git 历史
-#   4. 格式化输出为结构化面板
-# 约 100 行
-
-def skill_info(name: str) -> str:
-    """返回格式化的 Skill 详情字符串。"""
-    # 1. 定位 SKILL.md 路径
-    skill_path = resolve_skill_path(name)  # 从 manifest 查
-
-    # 2. 解析 frontmatter
-    fm, body = parse_frontmatter(skill_path / "SKILL.md")
-
-    # 3. 统计文件
-    files = list(skill_path.rglob("*"))
-    total_size = sum(f.stat().st_size for f in files if f.is_file())
-
-    # 4. 查 git 历史
-    stats = compute_stats(skill_name=name)
-
-    # 5. 最近变更
-    recent = get_recent_commits(name, limit=10)
-
-    # 6. 渲染输出
-    return render_info_panel(fm, stats, files, recent, total_size)
-```
-
-**YAML 解析容错**：
-
-```python
-def parse_frontmatter(path: Path) -> tuple[dict, str]:
-    content = path.read_text()
-    if not content.startswith("---"):
-        return {}, content
-    # 找第二个 ---
-    m = re.search(r"\n---\s*\n", content[3:])
-    if not m:
-        return {}, content
-    fm_text = content[3:3 + m.start()]
-    body = content[3 + m.end():]
+def watch(skills_root: str):
+    handler = DebouncedHandler(lambda _: snapshot(init=False))
+    observer = Observer()
+    observer.schedule(handler, skills_root, recursive=True)
+    observer.start()
     try:
-        fm = yaml.safe_load(fm_text) or {}
-    except yaml.YAMLError:
-        fm = {"_parse_error": True}
-    return fm, body
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        observer.stop()
+        observer.join()
 ```
 
 ---
 
-### 2.5 `src/manifest.py` — 清单管理
+### 2.7 `src/server.py` + `src/api.py` — Web 服务
+
+#### 2.7.1 FastAPI 应用
 
 ```python
-# 职责：
-#   1. 读取/写入 data/skills_manifest.json
-#   2. 快速查询 skill 的 category / source / hash
-#   3. 初始化时解析 .bundled_manifest
-# 约 80 行
+# src/server.py
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pathlib import Path
 
-MANIFEST_PATH = Path("data/skills_manifest.json")
+app = FastAPI(title="Hermes Skill Stats", version="1.0.0")
 
-@dataclass
-class SkillEntry:
-    name: str
-    category: str
-    source: str           # "bundled" | "bundled(modified)" | "user-created"
-    bundled_hash: str | None  # 来自 .bundled_manifest 的 MD5
-    current_hash: str | None  # SKILL.md 的当前 SHA256
-    first_seen: str | None
-    last_seen: str | None
+# 静态文件
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
-def load_manifest() -> dict[str, SkillEntry]: ...
-def save_manifest(entries: dict[str, SkillEntry]): ...
-def build_manifest(skills_root: Path, bundled: dict[str, str]) -> dict[str, SkillEntry]: ...
+# 模板
+templates = Jinja2Templates(directory="templates")
+
+# 注入全局变量
+@app.middleware("http")
+async def inject_config(request, call_next):
+    request.state.config = app.state.config
+    request.state.db = app.state.db
+    request.state.ops_log = app.state.ops_log
+    return await call_next(request)
+
+# API 路由
+from src.api import router as api_router
+app.include_router(api_router, prefix="/api")
+
+# 页面路由
+from src.api import pages_router
+app.include_router(pages_router)
 ```
 
-**Manifest 用途**：避免每次命令都扫描整个 skills 目录（尤其是 `hss list` 和 `hss info`）。
-
----
-
-### 2.6 `src/git.py` — Git 操作封装
+#### 2.7.2 API 路由设计
 
 ```python
-# 职责：
-#   1. run() - 执行 git 命令，返回 (stdout, stderr, returncode)
-#   2. init() - 初始化仓库
-#   3. commit() - 生成 commit
-#   4. 错误处理 - Git 不可用 / 仓库损坏 / 权限问题
-# 约 60 行
+# src/api.py
+router = APIRouter()
 
-import subprocess
+@router.get("/stats")
+def get_stats(request: Request, since: str | None = None):
+    """全局统计摘要。"""
+    db: StatsDB = request.state.db
+    return {"ok": True, "data": db.global_stats()}
 
-REPO_ROOT = Path(__file__).resolve().parent.parent  # hermes-skill-stats/
+@router.get("/skills")
+def list_skills(
+    request: Request,
+    category: str | None = None,
+    source: str | None = None,
+    sort_by: str = "name",
+    search: str | None = None,
+):
+    """Skill 列表。"""
+    db: StatsDB = request.state.db
+    skills = db.skill_list(category, source, sort_by)
+    if search:
+        skills = [s for s in skills
+                  if search.lower() in s["name"].lower()
+                  or search.lower() in s.get("description", "").lower()]
+    return {"ok": True, "data": skills}
 
-def run(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git"] + args,
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+@router.get("/skills/{name}")
+def skill_detail(request: Request, name: str):
+    """Skill 详情（统计 + 文件列表 + 文档内容）。"""
+    db: StatsDB = request.state.db
+    config = request.state.config
+    stat = db.skill_detail(name)
+    if not stat:
+        raise HTTPException(404, f"Skill '{name}' not found")
 
-def commit(message: str, files: list[str] | None = None) -> str | None:
-    """Stage + commit。返回 commit hash，失败返回 None。"""
-    ...
+    # 实时读取文件系统
+    skill_path = _find_skill_path(config.skills_root, name)
+    if skill_path:
+        frontmatter, body = parse_skill_md(skill_path / "SKILL.md")
+        html_content = markdown_to_html(body)
+        files = list_files(skill_path)
+    else:
+        frontmatter, html_content, files = {}, "", []
 
-def is_clean() -> bool:
-    """检查工作区是否有未提交变更。"""
-    ...
+    return {
+        "ok": True,
+        "data": {
+            "stat": stat,
+            "html_content": html_content,
+            "files": files,
+            "frontmatter": frontmatter,
+        }
+    }
+
+@router.get("/trends")
+def trends(request: Request, days: int = 30):
+    """每日创建/更新/删除趋势。"""
+    db: StatsDB = request.state.db
+    return {"ok": True, "data": db.trends(days)}
+
+@router.get("/events")
+def events(request: Request, since: str | None = None, limit: int = 20):
+    """最近的操作事件。"""
+    ops_log: OpsLog = request.state.ops_log
+    return {"ok": True, "data": ops_log.tail(limit, since)}
+
+@router.get("/config")
+def get_config(request: Request):
+    """当前配置（前端用轮询间隔等）。"""
+    cfg = request.state.config
+    return {
+        "ok": True,
+        "data": {
+            "polling_interval": cfg.polling.interval_seconds,
+            "auto_refresh": cfg.polling.dashboard_auto_refresh,
+        }
+    }
+```
+
+#### 2.7.3 启动流程
+
+```python
+def serve(host: str, port: int):
+    """hss serve 入口。"""
+    config = load_config()
+    config.server.host = host or config.server.host
+    config.server.port = port or config.server.port
+
+    ops_log = OpsLog(config.log)
+    stats_db = StatsDB("data/stats.db")
+    stats_db.init_schema()
+
+    # 启动时同步一次
+    result = stats_db.sync_from_log(ops_log)
+    if result["processed"] > 0:
+        print(f"  ↳ Synced {result['processed']} new events to SQLite")
+
+    # 注入到 app state
+    app.state.config = config
+    app.state.db = stats_db
+    app.state.ops_log = ops_log
+
+    import uvicorn
+    print(f"🚀 hss dashboard at http://{config.server.host}:{config.server.port}")
+    uvicorn.run(app, host=config.server.host, port=config.server.port)
 ```
 
 ---
 
-## 3. 数据流
+## 3. 前端设计
 
-### 3.1 快照流程
+### 3.1 技术栈
 
+| 层 | 技术 | 理由 |
+|----|------|------|
+| HTML | Jinja2 模板 + HTML5 | 服务端渲染，SEO 不相关但开发简单 |
+| CSS | 纯 CSS3 + CSS 变量 | 暗色主题通过变量切换，零构建 |
+| JS | 原生 JS (ES2020+) | 无框架依赖，fetch + DOM 操作 |
+| 图表 | Chart.js v4 (CDN) | 轻量，API 简洁 |
+| 高亮 | highlight.js (CDN) | 服务端渲染代码块，前端着色 |
+| 字体 | Google Fonts (CDN) | Inter + JetBrains Mono |
+
+### 3.2 实时刷新机制
+
+```javascript
+// static/app.js (或内联 script)
+
+const POLLING_INTERVAL = {{ config.polling.interval_seconds }} * 1000;
+let refreshTimer = null;
+let countdownTimer = null;
+
+// 页面加载时获取配置
+async function initPolling() {
+    const resp = await fetch('/api/config');
+    const { data } = await resp.json();
+
+    if (data.auto_refresh) {
+        startAutoRefresh(data.polling_interval * 1000);
+    }
+}
+
+function startAutoRefresh(interval) {
+    let remaining = interval;
+
+    refreshTimer = setInterval(async () => {
+        await refreshDashboard();
+        remaining = interval;
+    }, interval);
+
+    // 倒计时显示
+    countdownTimer = setInterval(() => {
+        remaining -= 1000;
+        updateCountdownDisplay(remaining);
+    }, 1000);
+}
+
+async function refreshDashboard() {
+    try {
+        const resp = await fetch('/api/stats');
+        const { data } = await resp.json();
+
+        // 平滑更新卡片数字（animateNumber）
+        animateNumber('stat-skills', data.total_skills);
+        animateNumber('stat-creates', data.total_creates);
+        animateNumber('stat-updates', data.total_updates);
+        animateNumber('stat-deletes', data.total_deletes);
+
+        // 更新图表数据（不重建 canvas）
+        trendsChart.data.datasets[0].data = data.trends.creates;
+        trendsChart.data.datasets[1].data = data.trends.updates;
+        trendsChart.data.datasets[2].data = data.trends.deletes;
+        trendsChart.update('none');  // 无动画过渡
+
+        // 更新最近事件
+        const eventsResp = await fetch('/api/events?limit=20');
+        const eventsData = await eventsResp.json();
+        updateEventList(eventsData.data);
+
+        document.getElementById('last-refresh').textContent =
+            new Date().toLocaleTimeString();
+
+    } catch (e) {
+        console.error('Refresh failed:', e);
+    }
+}
+
+// 手动刷新按钮
+document.getElementById('btn-refresh').addEventListener('click', refreshDashboard);
 ```
-用户运行 hss snapshot
-        │
-        ▼
-┌──────────────────┐
-│ 1. 扫描源目录     │  ~/.hermes/skills/ → tree_hash_dict
-│    build_tree()   │
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 2. 读取基线       │  data/skills/ (git HEAD) → tree_hash_dict
-│    build_tree()   │  首次运行基线为空
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 3. 树级 diff     │  added / modified / deleted
-│    diff_trees()   │  提取 skill 层级变更
-└────────┬─────────┘
-         │
-         ▼
-    ┌────┴────┐
-    │ 有变更？ │──No──▶ 输出 "No changes." → 结束
-    └────┬────┘
-         │Yes
-         ▼
-┌──────────────────┐
-│ 4. 检测重命名     │  对 (deleted, added) 对计算相似度
-│    detect_rename()│
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 5. 同步文件       │  rsync/拷贝：源 → data/skills/
-│    sync_files()   │
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 6. 生成 commit    │  描述性 message，包含 skill 名
-│     message       │
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 7. git add +      │  git add data/skills/ && git commit
-│    commit         │
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 8. 更新 manifest  │  更新 hash / last_seen
-│    update_manifest│
-└────────┬─────────┘
-         ▼
-       输出摘要
+
+### 3.3 CSS 变量体系
+
+```css
+/* static/app.css */
+:root {
+    /* 背景 */
+    --bg-primary:    #0a0e17;
+    --bg-card:       #111827;
+    --bg-card-hover: #1a2332;
+    --border-color:  #1e2d3d;
+
+    /* 文字 */
+    --text-primary:  #e2e8f0;
+    --text-secondary:#94a3b8;
+    --text-muted:    #64748b;
+
+    /* 品牌色 */
+    --accent:        #06b6d4;
+    --accent-dark:   #0891b2;
+    --amber:         #f59e0b;
+    --green:         #10b981;
+    --red:           #ef4444;
+
+    /* 间距 */
+    --gap-sm:        8px;
+    --gap-md:        16px;
+    --gap-lg:        24px;
+
+    /* 圆角 */
+    --radius-sm:     4px;
+    --radius-md:     8px;
+
+    /* 字体 */
+    --font-sans:     'Inter', system-ui, -apple-system, sans-serif;
+    --font-mono:     'JetBrains Mono', 'Consolas', monospace;
+
+    /* 阴影 */
+    --shadow-glow:   0 0 20px rgba(6, 182, 212, 0.08);
+    --shadow-card:   0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+body {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+    min-height: 100vh;
+}
 ```
 
-### 3.2 统计查询流程
+### 3.4 关键组件样式
 
-```
-用户运行 hss stats [--skill X]
-        │
-        ▼
-┌──────────────────┐
-│ 确定查询范围      │  --skill → 单 skill
-│                   │  默认 → 全部
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 读取 manifest     │  获取 skill → category 映射
-│                   │  加载 source 信息
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 遍历目标 skill    │  对每个 skill 路径执行 git log
-│                   │  解析 commit 分类为 创建/更新/删除
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 聚合 + 排序       │  按分类聚合 / 按更新次数排序
-└────────┬─────────┘
-         ▼
-┌──────────────────┐
-│ 格式化为表格      │  Unicode 边框，CJK 宽度适配
-└────────┬─────────┘
-         ▼
-       输出
+```css
+/* 卡片 */
+.card {
+    background: var(--bg-card);
+    border: 1px solid rgba(6, 182, 212, 0.08);
+    border-radius: var(--radius-md);
+    padding: 20px;
+    box-shadow: var(--shadow-card);
+    transition: border-color 0.2s;
+}
+.card:hover {
+    border-color: rgba(6, 182, 212, 0.15);
+}
+
+/* 统计卡片 */
+.stat-card {
+    text-align: center;
+    padding: 24px;
+}
+.stat-card .number {
+    font-size: 36px;
+    font-weight: 700;
+    font-family: var(--font-mono);
+    color: var(--accent);
+}
+.stat-card .label {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin-top: 4px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+
+/* 标签 */
+.tag {
+    display: inline-block;
+    padding: 2px 10px;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 500;
+    background: rgba(6, 182, 212, 0.1);
+    color: var(--accent);
+}
+
+/* 时间线 */
+.timeline {
+    position: relative;
+    padding-left: 24px;
+}
+.timeline::before {
+    content: '';
+    position: absolute;
+    left: 7px;
+    top: 0;
+    bottom: 0;
+    width: 1px;
+    background: var(--border-color);
+}
+.timeline-item {
+    position: relative;
+    padding-bottom: 20px;
+}
+.timeline-item::before {
+    content: '';
+    position: absolute;
+    left: -20px;
+    top: 5px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+}
+.timeline-item:first-child::before {
+    box-shadow: 0 0 8px var(--accent);
+}
+
+/* 导航栏 */
+.navbar {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    height: 56px;
+    background: rgba(10, 14, 23, 0.85);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    padding: 0 24px;
+}
+
+/* 代码块 — 由 highlight.js 主题 atom-one-dark 控制 */
 ```
 
 ---
 
-## 4. 项目文件结构
+## 4. 配置文件规范
 
-```
-hermes-skill-stats/
-│
-├── README.md                     # 项目说明、安装、快速开始
-├── FEASIBILITY.md                # 可行性分析
-├── REQUIREMENTS.md               # 需求说明
-├── DESIGN.md                     # 本文件
-├── pyproject.toml                # 项目配置 + 依赖声明
-│
-├── src/                          # 源代码
-│   ├── __init__.py
-│   ├── cli.py                    # 命令路由（~80 行）
-│   ├── snapshot.py               # 快照引擎（~150 行）
-│   ├── stats.py                  # 统计引擎（~120 行）
-│   ├── info.py                   # Skill 详情（~100 行）
-│   ├── manifest.py               # 清单管理（~80 行）
-│   ├── git.py                    # Git 封装（~60 行）
-│   └── diff.py                   # 树级 diff（~50 行）
-│
-├── data/                         # ⚠️ 由 Git 追踪
-│   ├── skills/                   # ~/.hermes/skills/ 的镜像
-│   │   └── ...                   # (由 hss snapshot 填充)
-│   └── skills_manifest.json      # 快速索引
-│
-├── tests/                        # 测试
-│   ├── __init__.py
-│   ├── test_snapshot.py
-│   ├── test_stats.py
-│   ├── test_diff.py
-│   └── fixtures/                 # 测试用的 mock skill 目录
-│       └── ...
-│
-├── scripts/                      # 辅助脚本
-│   └── install.sh                # 安装为系统命令（软链接或 PATH）
-│
-└── .gitignore
-    __pycache__/
-    *.pyc
-    .venv/
-    .pytest_cache/
+### `config.yaml`（项目默认）
+
+```yaml
+# Hermes Skill Stats — 配置文件
+# 用户可通过 ~/.hermes/hss_config.yaml 覆盖
+
+# 操作日志配置
+log:
+  path: "~/.hermes/logs/skill_ops.log"
+  max_size_mb: 10        # 单文件最大 10MB
+  max_files: 5           # 保留 5 个轮转文件
+  retention_days: 90     # 日志保留 90 天（0=永久）
+
+# UI 轮询配置
+polling:
+  interval_seconds: 30            # Dashboard 自动刷新间隔
+  dashboard_auto_refresh: true    # 是否默认开启
+
+# Web 服务配置
+server:
+  host: "127.0.0.1"
+  port: 8742
+
+# 路径配置
+skills_root: "~/.hermes/skills"   # Hermes skills 目录
+data_dir: "data"                  # 项目数据目录（相对路径）
 ```
 
 ---
 
-## 5. 关键设计决策
+## 5. CLI 命令一览
 
-### 5.1 为什么不用 SQLite？
-
-| 方案 | 存储 | 查询 | 备份 | 复杂度 |
-|------|------|------|------|--------|
-| SQLite | 额外数据库文件 | SQL | 需单独备份 | 高 |
-| **Git log** ✅ | 复用 Git 仓库 | `git log` 子命令 | Git 自带 | 低 |
-
-Git log 天然适合"文件变更历史"这个场景。`git log --follow -- data/skills/<skill>/` 直接给出操作序列。
-
-### 5.2 为什么是内容哈希而非 mtime？
-
-- `git clone` / `rsync` / 批量操作会重置 mtime
-- 内容哈希能精确判断"文件真的变了吗"
-- 性能：对 800 个文件做 SHA256 < 0.5s（实测约 50ms）
-
-### 5.3 Commit message 约定
-
-| 变更类型 | Message 格式 | 示例 |
-|----------|-------------|------|
-| 新建 | `✨ Created: <skill-name>` | `✨ Created: aws-msp-checkpoint-prep` |
-| 修改 | `🔄 Updated: <skill1>, <skill2>` | `🔄 Updated: humanizer (2 files changed)` |
-| 删除 | `🗑️  Deleted: <skill-name>` | `🗑️  Deleted: old-skill` |
-| 初始基线 | `📸 Initial baseline: N skills` | `📸 Initial baseline: 88 skills (83 bundled, 5 user)` |
-| 混合 | 多行 message | 每行一个变更 |
-
-这套约定使统计引擎能直接通过解析 commit message 分类操作类型。
-
-### 5.4 零外部依赖
-
-```
-标准库 only:
-  - argparse      CLI
-  - subprocess    git 调用
-  - pathlib       路径操作
-  - hashlib       文件哈希
-  - yaml          frontmatter 解析（Python 3.11+ 无内建 YAML）
-  - json          manifest 读写
-  - dataclasses   数据结构
-  - difflib       重命名检测
-  - unicodedata   CJK 宽度
-```
-
-唯一的问题：Python 标准库不含 YAML 解析器。在实际实现时有两种选择：
-- **A**：添加 `pyyaml` 依赖（最省事）
-- **B**：手写微型 YAML 解析器（只解析 flat key-value，够用）
-
-考虑到 SKILL.md 的 frontmatter 结构简单（全是 `key: value`，无嵌套映射/列表），方案 B 可行。如果 users 修改了 YAML 结构（添加嵌套），降级为无法解析该字段——不影响主流程。
-
-**决定**：当前 `pyproject.toml` 中不声明依赖。如果 SKILL.md frontmatter 复杂性增加，再引入 `pyyaml`。
+| 命令 | 说明 |
+|------|------|
+| `hss snapshot --init` | 初始基线：扫描 skills → 写日志 → SQLite → git commit |
+| `hss snapshot` | 增量快照：diff → 写日志 → SQLite → git commit |
+| `hss watch` | 实时监听 skills 目录变更，自动 snapshot |
+| `hss db-sync` | 手动将日志增量同步到 SQLite |
+| `hss db-rebuild` | 从日志全量重建 SQLite |
+| `hss stats [--top N] [--category X] [--since Y]` | 统计概览 |
+| `hss info <skill-name>` | Skill 详情（CLI） |
+| `hss list [--category X] [--source X] [--sort-by X]` | Skill 列表（CLI） |
+| `hss log [--tail N] [--since Y]` | 查看操作日志 |
+| `hss log --cleanup` | 清理过期日志（按 retention_days） |
+| `hss serve [--port P] [--host H]` | 启动 Web Dashboard |
+| `hss config` | 显示当前生效配置 |
+| `hss config --path` | 显示配置文件路径 |
 
 ---
 
-## 6. 错误处理策略
+## 6. 关键时序
 
-| 错误场景 | 处理方式 |
-|----------|---------|
-| Git 未安装 | 启动时检测，友好提示 "git not found" |
-| 仓库未初始化 | `hss snapshot` 自动 `git init`（首次） |
-| 源目录不存在 | 友好提示，不崩溃 |
-| SKILL.md 缺少 frontmatter | info 命令显示 "No metadata"，不影响 stats |
-| YAML 解析失败 | 降级显示，标注 "⚠ parse error" |
-| Git 操作失败 | 输出 stderr，不阻塞后续操作 |
-| 权限不足 | 捕获 PermissionError，提示用户 |
+### 6.1 Skill 被修改时的完整数据流
+
+```
+1. Hermes Agent 调用 skill_manage(action='patch', ...)
+       │ 修改 /home/hw/.hermes/skills/creative/humanizer/SKILL.md
+       │
+2. hss watch (inotify) 检测到文件变更
+       │ 500ms 防抖
+       │
+3. hss snapshot 执行
+       ├── tree_hash(~/.hermes/skills/) vs tree_hash(data/skills/)
+       │   → detected: modified: ["creative/humanizer/SKILL.md"]
+       │
+       ├── group_by_skill() → {"humanizer": {"action": "update", ...}}
+       │
+       ├── ops_log.write(LogEntry(op="update", skill="humanizer", ...))
+       │   → skill_ops.log 新增一行 JSON
+       │
+       ├── stats_db.sync_from_log()
+       │   → skills 表: humanizer.update_count += 1, last_seen = now
+       │   → daily_stats 表: {date, "humanizer", updates+=1}
+       │
+       ├── 拷贝文件: data/skills/creative/humanizer/SKILL.md
+       │
+       └── git commit: "🔄 Updated: humanizer (1 file)"
+       │
+4. Dashboard 下一次轮询 (30s 后)
+       ├── GET /api/stats → SQLite → total_updates += 1
+       ├── GET /api/events?since=... → log tail → 新事件
+       │
+       └── UI 更新: 卡片数字 + 1, Top 排名刷新, 事件列表新增一条
+```
+
+### 6.2 首次安装时序
+
+```
+用户: pip install hermes-skill-stats
+用户: cd ~/workspace/hermes-skill-stats
+用户: hss snapshot --init
+
+  → 扫描 ~/.hermes/skills/ (88 skills, ~800 文件)
+  → 写入 88 条 LogEntry(op="init") 到 skill_ops.log
+  → stats_db.init_schema()
+  → stats_db.rebuild_from_log()  → SQLite 填充 88 条
+  → 拷贝 800 文件到 data/skills/
+  → git init && git commit "📸 Initial baseline: 88 skills"
+  → 输出: ✅ Ready. Run 'hss serve' to start dashboard.
+```
 
 ---
 
-## 7. 测试策略
+## 7. 错误处理矩阵
 
-```
-tests/
-├── test_diff.py       # 单元测试：tree_hash、diff、rename 检测
-├── test_stats.py      # 单元测试：commit 分类、聚合逻辑
-├── test_snapshot.py   # 集成测试：完整快照流程（用 fixtures/）
-└── fixtures/
-    ├── source/        # 模拟 ~/.hermes/skills/ 结构
-    └── bundled_manifest.txt
-```
-
-**测试覆盖目标**：
-- `diff.py`：100%（纯函数，无副作用）
-- `stats.py`：核心分类逻辑 100%
-- `snapshot.py`：关键路径 80%（含文件 I/O）
-- `info.py`：frontmatter 解析边界情况
+| 错误 | 处理 |
+|------|------|
+| `~/.hermes/skills/` 不存在 | 退出 + 提示 "Skills directory not found" |
+| 日志文件无法写入 | 退出 + 提示权限问题 |
+| 日志轮转失败 | 警告 + 继续写入当前文件 |
+| SQLite 锁冲突 (WAL) | SQLite 自动重试 (busy_timeout=5000) |
+| Git 不可用 | 跳过 commit，警告但不中断 snapshot |
+| 端口被占用 | 退出 + 提示 "Port 8742 in use" |
+| SKILL.md 无 frontmatter | 降级显示，不报错 |
+| YAML 解析失败 | 降级为 `{"_parse_error": true}` |
+| Chart.js CDN 不可达 | 图表区域显示 "⚠ Charts unavailable"，文字数据仍可见 |
+| 连续 3 次 API 轮询失败 | 显示黄色警告横幅 "⚠ Connection lost — retrying..." |
 
 ---
 
-## 8. 版本规划
+## 8. 里程碑与模块依赖
 
-| 版本 | 内容 | 预计代码量 |
-|------|------|-----------|
-| v0.1.0 | snapshot --init + snapshot | ~300 行 |
-| v0.2.0 | stats + info + list | ~500 行 |
-| v0.3.0 | watch 模式 + 重命名检测 | ~600 行 |
-| v1.0.0 | 文档完善 + 测试 80%+ | ~600 行 + 测试 |
+```
+M2: log.py ──┬──▶ M3: snapshot.py + diff.py
+M2: config.py┘         │
+                        ▼
+M2: db.py ────────▶ M4: stats.py + info.py + cli.py
+                           │
+                           ▼
+                    M5: server.py + api.py
+                           │
+                           ▼
+                    M6: templates/ + static/ + watcher.py → v1.0.0
+```
