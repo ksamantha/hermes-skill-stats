@@ -27,6 +27,9 @@ data/stats.db
 data/stats.db-shm
 data/stats.db-wal
 
+# Plugin compiled output
+plugins/hss-skill-tracker/dist/
+
 # Deployment
 deploy.log
 .hss_pids

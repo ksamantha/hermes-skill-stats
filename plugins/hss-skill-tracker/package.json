@@ -1,0 +1,12 @@
+{
+  "name": "hss-skill-tracker",
+  "version": "1.0.1",
+  "description": "Records OpenClaw skill usage events to hss operations log via after_tool_call hook",
+  "license": "MIT",
+  "openclaw": {
+    "extensions": ["./src/index.ts"]
+  },
+  "scripts": {
+    "build": "tsc"
+  }
+}
