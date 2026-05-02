@@ -146,9 +146,18 @@ hss stats --top 10                 # Top N
 ### F6：实时监听（`hss watch`）
 
 **行为**：
-使用 inotify / watchdog 监听 `~/.hermes/skills/`，检测到文件变更后：
-1. 防抖（500ms 内多次变更合并为一次处理）
-2. 自动执行增量快照（→ 写日志 → 同步 SQLite）
+使用 inotify / watchdog 监听 `~/.hermes/skills/`：
+
+| 监听事件 | 检测目标 | 触发动作 | 精度 |
+|----------|----------|----------|------|
+| `IN_CLOSE_WRITE` / `IN_MODIFY` | 文件内容修改 | 增量快照 → `create`/`update`/`delete` 日志 | 精确 |
+| `IN_ACCESS` | SKILL.md 被读取 | 记录使用事件 → `use` 日志 | 近似（见下文） |
+
+1. 修改类事件：防抖 500ms，合并后执行增量快照（→ 写变更日志 → 同步 SQLite）
+2. **读取类事件**：检测到 SKILL.md 被读取时，写入 `op="use"` 日志
+   - 自带去重：同一 Skill + 同一 5 分钟窗口内只记录 1 次
+   - 这保证每个 Hermes 会话中每个 Skill 最多被计 `use` 一次
+   - ⚠️ `use` 事件是**近似值**（会话级粒度），非精确调用次数
 
 **优先级**：提升至 **P1**（日志系统的实时数据入口）
 
@@ -176,9 +185,11 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 
 | 组件 | 数据来源 |
 |------|----------|
-| 统计卡片 (Skills/Creates/Updates/Deletes) | SQLite `skills` 表聚合 |
+| 统计卡片 (Skills/Creates/Updates/Deletes/Uses) | SQLite `skills` 表聚合 |
 | 变更趋势图 (折线图 7/30/90天) | SQLite `daily_stats` 表 |
-| Top 10 最活跃 Skills | SQLite `skills` 表按 `update_count DESC` |
+| 使用趋势图 (折线图 7/30/90天) | SQLite `daily_usage` 表 |
+| Top 10 最活跃 Skills（按修改次数） | SQLite `skills` 表按 `update_count DESC` |
+| 🔥 常用 Skills（按使用次数） | SQLite `skills` 表按 `use_count DESC` |
 | 分类分布 (柱状图) | SQLite `skills` 表 `GROUP BY category` |
 | 最近变更列表 | `skill_ops.log` tail 最近 20 行 |
 
@@ -208,6 +219,7 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 | 📊 变更统计 | SQLite `skills` 表 | SQL 查询 |
 | 📁 文件清单 | `~/.hermes/skills/<cat>/<name>/` 目录扫描 | **实时文件系统读取** |
 | 📜 变更时间线 | `skill_ops.log` grep 该 skill | 日志过滤 |
+| 🔢 使用统计 | SQLite `skills.use_count` + `skills.last_used` | SQL 查询 |
 
 **关键设计决策**：文档内容和文件清单不走 SQLite 缓存，始终实时读取最新文件。这保证用户打开详情页看到的是当前 Skill 的实际内容，无缓存延迟。
 
@@ -217,14 +229,16 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 
 | 端点 | 数据源 | 说明 |
 |------|--------|------|
-| `/api/stats` | SQLite | 全局统计 |
-| `/api/skills` | SQLite | Skill 列表 |
+| `/api/stats` | SQLite | 全局统计（含 `total_uses`） |
+| `/api/skills` | SQLite | Skill 列表（含 `use_count` 字段，支持 `?sort_by=use_count`） |
 | `/api/skills/<name>` | SQLite + 文件系统 | Skill 详情 |
 | `/api/skills/<name>/content` | 文件系统 | SKILL.md 渲染 HTML |
 | `/api/skills/<name>/file/<path>` | 文件系统 | 附属文件内容 |
-| `/api/trends` | SQLite `daily_stats` | 趋势数据 |
-| `/api/events` | `skill_ops.log` | 操作事件流 |
-| `/api/config` | 配置文件 | 当前配置（轮询间隔等） |
+| `/api/trends` | SQLite `daily_stats` | 变更趋势数据 |
+| `/api/usage` | SQLite `daily_usage` | 使用趋势数据 |
+| `/api/top-uses` | SQLite | 🔥 常用 Skills Top N（按 `use_count DESC`） |
+| `/api/events` | `skill_ops.log` | 操作事件流（含 `op=use` 事件） |
+| `/api/config` | 配置文件 | 当前配置 |
 
 ---
 
@@ -240,6 +254,8 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 {"ts":"2026-05-02T14:40:00.789Z","op":"delete","skill":"old-skill","category":"devops"}
 {"ts":"2026-05-02T14:45:00.000Z","op":"rename","skill":"new-name","old_name":"old-name","category":"research"}
 {"ts":"2026-05-02T14:50:00.000Z","op":"init","skill":"ascii-art","category":"creative","source":"bundled","hash":"6eed9eb0c..."}
+{"ts":"2026-05-02T15:10:00.000Z","op":"use","skill":"humanizer","category":"creative","source":"watch"}
+{"ts":"2026-05-02T15:12:00.000Z","op":"use","skill":"aws-msp-case-study-writing","category":"research","source":"manual"}
 ```
 
 **字段说明**：
@@ -247,15 +263,22 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 | 字段 | 类型 | 说明 | 哪些 op 有 |
 |------|------|------|------------|
 | `ts` | ISO8601 | 事件时间 | 全部 |
-| `op` | enum | `create` / `update` / `delete` / `rename` / `init` | 全部 |
+| `op` | enum | `create` / `update` / `delete` / `rename` / `init` / **`use`** | 全部 |
 | `skill` | string | Skill 名称 | 全部 |
 | `category` | string | 分类 | 全部 |
 | `source` | string | `bundled` / `bundled(modified)` / `user-created` | create / init |
+| `source` | string | **`watch`**（inotify 自动检测）/ **`manual`**（hss track-use） | **use** |
 | `old_name` | string | 旧名称 | rename |
 | `changed_files` | [string] | 变更的文件列表 | update |
 | `files` | int | 文件数 | create |
 | `size_bytes` | int | 总大小 | create |
 | `diff_bytes` | int | 变更字节数 | update |
+
+**`use` 事件的特殊性**：
+- 不是文件变更事件——SKILL.md 内容没有变化
+- 而是 Hermes Agent **读取了 SKILL.md**（即 `skill_view(name)` 被调用）
+- 由 `hss watch` 的 IN_ACCESS 监听自动检测，或 `hss track-use <name>` 手动记录
+- 自带 5 分钟窗口去重：同一 Skill 在同一窗口内无论被读取多少次，只产生 1 条 `use` 日志
 
 **日志写入**：
 - 所有写入操作由 `hss snapshot` 和 `hss watch` 触发
@@ -342,16 +365,26 @@ CREATE TABLE IF NOT EXISTS skills (
     create_count INTEGER DEFAULT 0,
     update_count INTEGER DEFAULT 0,
     delete_count INTEGER DEFAULT 0,
+    use_count    INTEGER DEFAULT 0,  -- 🔥 使用次数（会话级近似）
+    last_used    TEXT,               -- 最后一次使用时间
     is_active   INTEGER DEFAULT 1    -- 0=已删除
 );
 
--- 每日统计（趋势图数据源）
+-- 每日变更统计（趋势图数据源）
 CREATE TABLE IF NOT EXISTS daily_stats (
     date        TEXT,                -- YYYY-MM-DD
     skill_name  TEXT,
     creates     INTEGER DEFAULT 0,
     updates     INTEGER DEFAULT 0,
     deletes     INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name)
+);
+
+-- 🔥 每日使用统计（使用趋势图数据源）
+CREATE TABLE IF NOT EXISTS daily_usage (
+    date        TEXT,                -- YYYY-MM-DD
+    skill_name  TEXT,
+    uses        INTEGER DEFAULT 0,
     PRIMARY KEY (date, skill_name)
 );
 
@@ -364,14 +397,22 @@ CREATE TABLE IF NOT EXISTS _sync_cursor (
 );
 ```
 
+**新增索引**：
+
+```sql
+CREATE INDEX IF NOT EXISTS idx_skills_use_count ON skills(use_count DESC);
+CREATE INDEX IF NOT EXISTS idx_daily_usage_date ON daily_usage(date);
+```
+
 **数据同步**（`hss db-sync`）：
 1. 读取 `_sync_cursor` 获得上次消费位置
 2. 从 `skill_ops.log`（及轮转文件）的 `last_offset` 处开始读取
 3. 解析 JSONL 事件，逐个应用到 SQLite：
-   - `create` → INSERT 到 `skills` 表 + `daily_stats` +1
-   - `update` → UPDATE `skills` 表 + `daily_stats` +1
-   - `delete` → 标记 `is_active=0` + `daily_stats` +1
+   - `create` → INSERT 到 `skills` 表 + `daily_stats.create` +1
+   - `update` → UPDATE `skills` 表 + `daily_stats.update` +1
+   - `delete` → 标记 `is_active=0` + `daily_stats.delete` +1
    - `rename` → UPDATE `skills.name`
+   - **`use` → UPDATE `skills.use_count + 1, skills.last_used = ts` + `daily_usage.uses` +1**
 4. 更新 `_sync_cursor`
 
 **触发时机**：
@@ -530,32 +571,38 @@ font-family:
 #### Dashboard 布局
 
 ```
-┌──────────────────────────────────────────────────┐
-│ [导航栏: Logo | Dashboard | Skills | 刷新按钮]    │
-├──────────┬──────────┬──────────┬─────────────────┤
-│  Skills  │ Creates  │ Updates  │   Deletes       │  ← 统计卡片行
-│   88     │    8     │   43     │     1           │
-├──────────┴──────────┴──────────┴─────────────────┤
-│                                                    │
-│  📈 变更趋势                        [7天|30天|90天] │
-│  ┌────────────────────────────────────────────┐   │
-│  │        折线图 (Chart.js)                    │   │
-│  └────────────────────────────────────────────┘   │
-│                                                    │
-│  🏆 Top 活跃 Skills    │  📊 分类分布             │
-│  ┌──────────────────┐  │  ┌──────────────────┐   │
-│  │ Skill 名称  (次数) │  │  │ 柱状图            │   │
-│  └──────────────────┘  │  └──────────────────┘   │
-│                                                    │
-│  📋 最近事件                                       │
-│  ┌────────────────────────────────────────────┐   │
-│  │ ● 14:40  Deleted  old-skill    [devops]     │   │
-│  │ ● 14:35  Updated  humanizer    [creative]   │   │
-│  │ ● 14:30  Created  my-skill     [productivity]│   │
-│  └────────────────────────────────────────────┘   │
-│                                                    │
-│  上次刷新: 14:45:30  [倒计时进度条 ████░░ 22s]    │
-└──────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│ [导航栏: Logo | Dashboard | Skills | 刷新按钮]            │
+├──────────┬──────────┬──────────┬──────────┬──────────────┤
+│ 📦 Skills│ ✨ Creates│ 🔄 Updates│ 🗑️ Deletes│ 🐝 Uses     │← 5 张统计卡片
+│   88     │    8     │   43     │     1    │    156      │
+├──────────┴──────────┴──────────┴──────────┴──────────────┤
+│                                                            │
+│  📈 变更趋势                            [7天|30天|90天]     │
+│  ┌────────────────────────────────────────────────────┐   │
+│  │        折线图 (Chart.js) — blue/green/red lines     │   │
+│  └────────────────────────────────────────────────────┘   │
+│                                                            │
+│  📈 使用趋势                            [7天|30天|90天]     │
+│  ┌────────────────────────────────────────────────────┐   │
+│  │        折线图 (Chart.js) — purple line              │   │
+│  └────────────────────────────────────────────────────┘   │
+│                                                            │
+│  🏆 变更活跃 Top 10│ 🔥 常用 Skills│ 📊 分类分布          │
+│  ┌──────────────┐ │ ┌────────────┐ │ ┌──────────────┐    │
+│  │ Skill (次数)  │ │ │ Skill (次数)│ │ │ 柱状图        │    │
+│  └──────────────┘ │ └────────────┘ │ └──────────────┘    │
+│                                                            │
+│  📋 最近事件                                               │
+│  ┌────────────────────────────────────────────────────┐   │
+│  │ ● 15:10  Used      humanizer          [creative]   │   │
+│  │ ● 14:40  Deleted   old-skill          [devops]     │   │
+│  │ ● 14:35  Updated   humanizer          [creative]   │   │
+│  │ ● 14:30  Created   my-skill           [productivity]│   │
+│  └────────────────────────────────────────────────────┘   │
+│                                                            │
+│  上次刷新: 14:45:30  [倒计时进度条 ████░░ 22s]            │
+└──────────────────────────────────────────────────────────┘
 ```
 
 #### Skill 详情页布局
@@ -586,6 +633,80 @@ font-family:
 - [ ] 响应式布局（1280px 以下自适应）
 - [ ] 代码块语法高亮正确
 - [ ] 页面无 jank（60fps 滚动）
+
+---
+
+### F17：Skill 使用次数统计（核心新增）🔥
+
+**核心问题**：当前架构只追踪了 Skill 的**变更次数**（create/update/delete），没有追踪每个 Skill 被 Hermes Agent **实际加载使用**的次数。这是本次补漏的重点。
+
+**定义**：「使用一次」= Hermes Agent 在一次会话中通过 `skill_view(name)` 加载了该 Skill 的 `SKILL.md` 文件。
+
+#### 数据来源（双通道）
+
+```
+通道 A: 自动检测 (精度: ~会话级)
+  hss watch ──IN_ACCESS──▶ SKILL.md 被读取
+                              │
+                    5 分钟窗口去重
+                              │
+                            op="use"
+                          source="watch"
+
+通道 B: 手动记录 (精度: 精确)
+  用户在终端执行:
+    hss track-use humanizer
+  或 Hermes Agent 对话中调用:
+    terminal: hss track-use humanizer
+                              │
+                            op="use"
+                          source="manual"
+```
+
+#### 为什么 `use` 是近似值而非精确次数
+
+| 场景 | 实际发生 | IN_ACCESS 检测结果 | 影响 |
+|------|----------|-------------------|------|
+| 同一会话中首次 `skill_view("X")` | 读取文件 | ✅ 检测到 1 次 | 正确 |
+| 同一会话中第二次 `skill_view("X")` | 内存缓存，不读文件 | ❌ 未检测到 | 漏计 |
+| 5 分钟内多次 IN_ACCESS | 同窗口去重 | 只计 1 次 | 被合并 |
+| 新会话中再次 `skill_view("X")` | 重新读取文件 | ✅ 检测到 1 次 | 正确 |
+| `hss track-use X` | 人为调用 | — | 精确 |
+
+> **结论**：`use_count` 是「会话使用次数」的近似——每个 Skill 在每个 Hermes 会话中最多被计数 1 次。这实际上是一个**更有意义的指标**：它衡量的是"这个 Skill 在多少个会话中被需要"，而非"在会话中被反复调用了多少次"。
+
+#### CLI 命令
+
+```bash
+hss track-use <skill-name>    # 手动记录一次使用
+hss stats --top-uses 10       # 🔥 常用 Skills 排名
+```
+
+**输出示例**：
+```
+🔥 Most Used Skills
+  1. humanizer                  12 uses  (last: 2026-05-02 15:10)
+  2. aws-msp-case-study-writing  9 uses  (last: 2026-05-02 14:30)
+  3. aws-msp-checkpoint-prep     7 uses  (last: 2026-05-01 18:45)
+  4. hermes-agent                5 uses  (last: 2026-04-30 10:22)
+  5. pdf-image-text-edit         4 uses  (last: 2026-04-29 16:15)
+```
+
+#### Dashboard 新增组件
+
+| 组件 | 位置 | 内容 |
+|------|------|------|
+| 🐝 Uses 统计卡片 | 仪表板第 5 张卡片 | 全局总使用次数 |
+| 📈 使用趋势图 | 仪表板第二行 | 每日使用次数折线图（7/30/90 天） |
+| 🔥 常用 Skills | 仪表板左侧 | Top 10 按 `use_count DESC` |
+| 🔢 使用统计 | Skill 详情页 | `use_count` + `last_used` |
+
+#### 验收标准
+- [ ] IN_ACCESS 检测到 SKILL.md 读取 → 产生 `use` 日志
+- [ ] 5 分钟窗口去重正确
+- [ ] `hss track-use <name>` 手动记录正确
+- [ ] SQLite `use_count` + `daily_usage` 正确同步
+- [ ] Dashboard 使用排名数据准确
 
 ---
 
@@ -669,8 +790,10 @@ Web 后端（pip install）:
 | 首次安装 | `hss snapshot --init` |
 | 手动记录变更 | `hss snapshot` |
 | 开启实时监听 | `hss watch` |
+| 手动记录 Skill 使用 | `hss track-use <name>` |
 | 手动同步数据库 | `hss db-sync` |
-| 查看统计 | `hss stats --top 10` |
+| 查看变更统计 | `hss stats --top 10` |
+| 查看使用排名 | `hss stats --top-uses 10` |
 | 查看日志 | `hss log --tail 20` |
 | 清理旧日志 | `hss log --cleanup` |
 
@@ -682,8 +805,10 @@ Web 后端（pip install）:
 | 查看仪表板 | 浏览器打开 `http://127.0.0.1:8742` |
 | 阅读 Skill 完整文档 | Skills → 点击名称 → 📖 文档内容 |
 | 了解 Skill 是什么、怎么用 | 详情页上半部，SKILL.md 完整渲染 |
-| 查看变更趋势 | Dashboard 趋势图 |
-| 查看 Top 活跃 Skill | Dashboard 🏆 排名 |
+| 查看变更趋势 | Dashboard 变更趋势图 |
+| 查看使用趋势 | Dashboard 使用趋势图 |
+| 查看 Top 活跃 Skill | Dashboard 🏆 变更排名 |
+| 查看常用 Skills | Dashboard 🔥 使用排名 |
 
 ---
 
@@ -694,12 +819,12 @@ Web 后端（pip install）:
 | M1 | 项目骨架 + 三份设计文档 | ✅ 已完成 |
 | M2 | 日志系统 + 配置系统 + SQLite Schema | `src/log.py`, `src/config.py`, `src/db.py` |
 | M3 | 快照引擎（集成日志写入 + SQLite 同步） | `src/snapshot.py`, `src/diff.py` |
-| M4 | CLI 命令（stats/info/list/log） | `src/cli.py`, `src/stats.py`, `src/info.py` |
-| M5 | Web 后端（FastAPI + API 路由 + Markdown 渲染） | `src/server.py`, `src/api.py` |
-| M6 | Web 前端（Dashboard + 列表 + 详情 + 实时刷新） | `templates/`, `static/` |
-| M7 | 实时监听 + 集成测试 | `src/watcher.py`, v1.0.0 |
+| M4 | CLI 命令（stats/info/list/log/track-use） | `src/cli.py`, `src/stats.py`, `src/info.py` |
+| M5 | Web 后端（FastAPI + API 路由 + Markdown 渲染 + 使用数据接口） | `src/server.py`, `src/api.py` |
+| M6 | Web 前端（Dashboard 含 Uses 卡片+使用趋势+常用排名 + 列表 + 详情） | `templates/`, `static/` |
+| M7 | 实时监听（IN_ACCESS 使用检测 + IN_MODIFY 变更检测）+ 集成测试 | `src/watcher.py`, v1.0.0 |
 
-### 技术决策（已确定）
+### 关键设计原则（已确定）
 
 | 决策项 | 选择 | 理由 |
 |--------|------|------|
@@ -710,4 +835,5 @@ Web 后端（pip install）:
 | 数据存储 | **SQLite (WAL)** | 零配置、读并发 |
 | 事件日志 | **JSONL + fcntl 文件锁** | 人类可读、易处理、并发安全 |
 | CSS | **纯 CSS3 + 变量** | 零构建、高可维护 |
-| 实时方案 | **轮询 (setInterval)** | 简单可靠，单人使用无需 WebSocket |
+| 实时方案 | **轮询 (setInterval)** | 简单可靠 |
+| 使用检测 | **inotify IN_ACCESS + 5分钟去重** | 无侵入、会话级近似 |

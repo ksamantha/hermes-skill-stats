@@ -199,6 +199,7 @@ class OpType(str, Enum):
     DELETE = "delete"
     RENAME = "rename"
     INIT   = "init"
+    USE    = "use"     # 🔥 使用事件（非文件变更，而是被读取）
 
 @dataclass
 class LogEntry:
@@ -219,11 +220,14 @@ class LogEntry:
     # rename 专用
     old_name: str | None = None
 
+    # use 专用 🔥
+    use_source: str | None = None  # "watch" (自动) | "manual" (手动 hss track-use)
+
     def to_json(self) -> str:
         """序列化为一行 JSON，不含换行符。"""
         d = {"ts": self.ts, "op": self.op, "skill": self.skill, "category": self.category}
         for f in ["source", "files", "size_bytes", "changed_files",
-                   "diff_bytes", "old_name"]:
+                   "diff_bytes", "old_name", "use_source"]:
             v = getattr(self, f)
             if v is not None:
                 d[f] = v
@@ -356,7 +360,7 @@ class OpsLog:
 #### 2.4.1 Schema
 
 ```sql
--- Schema version: 1
+-- Schema version: 2  (v2: added use tracking)
 
 CREATE TABLE IF NOT EXISTS skills (
     name         TEXT PRIMARY KEY,
@@ -374,6 +378,8 @@ CREATE TABLE IF NOT EXISTS skills (
     create_count INTEGER DEFAULT 0,
     update_count INTEGER DEFAULT 0,
     delete_count INTEGER DEFAULT 0,
+    use_count    INTEGER DEFAULT 0,  -- 🔥 v2: 使用次数（会话级近似）
+    last_used    TEXT,               -- 🔥 v2: 最后使用时间
     is_active    INTEGER DEFAULT 1
 );
 
@@ -383,6 +389,14 @@ CREATE TABLE IF NOT EXISTS daily_stats (
     creates    INTEGER DEFAULT 0,
     updates    INTEGER DEFAULT 0,
     deletes    INTEGER DEFAULT 0,
+    PRIMARY KEY (date, skill_name)
+);
+
+-- 🔥 v2: 每日使用统计
+CREATE TABLE IF NOT EXISTS daily_usage (
+    date       TEXT,
+    skill_name TEXT,
+    uses       INTEGER DEFAULT 0,
     PRIMARY KEY (date, skill_name)
 );
 
@@ -396,7 +410,9 @@ CREATE TABLE IF NOT EXISTS _sync_cursor (
 CREATE INDEX IF NOT EXISTS idx_skills_category ON skills(category);
 CREATE INDEX IF NOT EXISTS idx_skills_source ON skills(source);
 CREATE INDEX IF NOT EXISTS idx_skills_update_count ON skills(update_count DESC);
+CREATE INDEX IF NOT EXISTS idx_skills_use_count ON skills(use_count DESC);      -- 🔥 v2
 CREATE INDEX IF NOT EXISTS idx_daily_date ON daily_stats(date);
+CREATE INDEX IF NOT EXISTS idx_daily_usage_date ON daily_usage(date);           -- 🔥 v2
 ```
 
 #### 2.4.2 核心 API
@@ -494,22 +510,47 @@ class StatsDB:
                 WHERE name = ?
             """, (skill, ts, entry["old_name"]))
 
-        # 更新 daily_stats（UPSERT）
-        field = op if op in ("create", "update", "delete") else "create"
-        c.execute(f"""
-            INSERT INTO daily_stats (date, skill_name, {field}s)
-            VALUES (?, ?, 1)
-            ON CONFLICT(date, skill_name) DO UPDATE SET {field}s = {field}s + 1
-        """, (date, skill))
+        elif op == "use":
+            # 🔥 使用事件：更新 use_count + last_used
+            c.execute("""
+                UPDATE skills SET
+                    use_count = use_count + 1,
+                    last_used = ?
+                WHERE name = ?
+            """, (ts, skill))
+            # daily_usage 递增
+            c.execute("""
+                INSERT INTO daily_usage (date, skill_name, uses)
+                VALUES (?, ?, 1)
+                ON CONFLICT(date, skill_name) DO UPDATE SET uses = uses + 1
+            """, (date, skill))
+            return  # use 事件不写入 daily_stats（只有变更事件写）
+
+        # 变更事件更新 daily_stats（UPSERT）
+        if op != "use":
+            field = op if op in ("create", "update", "delete") else "create"
+            c.execute(f"""
+                INSERT INTO daily_stats (date, skill_name, {field}s)
+                VALUES (?, ?, 1)
+                ON CONFLICT(date, skill_name) DO UPDATE SET {field}s = {field}s + 1
+            """, (date, skill))
 
     # ── 查询 API ───────────────────────────────
 
     def global_stats(self) -> dict:
-        """返回 {total_skills, total_creates, total_updates, total_deletes}。"""
+        """返回 {total_skills, total_creates, total_updates, total_deletes, total_uses}。"""
         ...
 
     def top_skills(self, n: int = 10) -> list[dict]:
         """按 update_count 降序返回 Top N Skill。"""
+        ...
+
+    def top_used_skills(self, n: int = 10) -> list[dict]:
+        """🔥 按 use_count 降序返回 Top N 常用 Skill。"""
+        ...
+
+    def usage_trends(self, days: int = 30) -> list[dict]:
+        """🔥 返回每日 uses 时序数据。"""
         ...
 
     def category_distribution(self) -> list[dict]:
@@ -654,29 +695,76 @@ from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
 
 class DebouncedHandler(FileSystemEventHandler):
-    DEBOUNCE_MS = 500
+    """分通道处理：IN_ACCESS → 使用事件 | IN_MODIFY/IN_CLOSE_WRITE → 变更事件"""
+    MODIFY_DEBOUNCE_MS = 500
+    ACCESS_DEBOUNCE_MS = 300_000  # 🔥 5 分钟窗口去重
 
-    def __init__(self, callback):
-        self._callback = callback
-        self._timer: threading.Timer | None = None
-        self._pending = set()
+    def __init__(self, snapshot_callback, use_callback):
+        self._snapshot = snapshot_callback
+        self._use = use_callback
+        self._modify_timer: threading.Timer | None = None
+        self._modify_pending: set = set()
+        self._access_timer: threading.Timer | None = None
+        self._access_pending: set = set()
+        self._access_history: dict[str, float] = {}  # 🔥 skill → last logged timestamp
 
     def on_any_event(self, event):
-        self._pending.add(event.src_path)
-        if self._timer:
-            self._timer.cancel()
-        self._timer = threading.Timer(
-            self.DEBOUNCE_MS / 1000,
-            self._fire
+        path = event.src_path
+        if not path.endswith("SKILL.md"):
+            return  # 只关心 SKILL.md
+
+        if event.event_type in ("IN_MODIFY", "IN_CLOSE_WRITE", "IN_CREATE",
+                                 "IN_DELETE", "IN_MOVED_FROM", "IN_MOVED_TO"):
+            # 变更事件 → 防抖后调 snapshot
+            self._modify_pending.add(path)
+            if self._modify_timer:
+                self._modify_timer.cancel()
+            self._modify_timer = threading.Timer(
+                self.MODIFY_DEBOUNCE_MS / 1000, self._fire_modify
+            )
+            self._modify_timer.start()
+
+        elif event.event_type == "IN_ACCESS":
+            # 🔥 使用事件 → 5 分钟窗口去重
+            now = time.time()
+            last = self._access_history.get(path, 0)
+            if now - last >= self.ACCESS_DEBOUNCE_MS / 1000:
+                self._access_history[path] = now
+                skill_name = self._extract_skill_name(path)
+                self._use(skill_name)
+
+    def _fire_modify(self):
+        self._snapshot(self._modify_pending)
+        self._modify_pending.clear()
+
+    @staticmethod
+    def _extract_skill_name(skill_path: str) -> str:
+        """从路径提取 skill 名称：.../<category>/<name>/SKILL.md → <name>"""
+        return Path(skill_path).parent.name
+
+
+def watch(skills_root: str, ops_log: OpsLog):
+    def on_use(skill_name: str):
+        """记录一次使用事件到日志。"""
+        # 从 skills_root 查找 category
+        category = _find_category(Path(skills_root), skill_name)
+        entry = LogEntry(
+            ts=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") +
+               f"{datetime.now(timezone.utc).microsecond // 1000:03d}Z",
+            op=OpType.USE,
+            skill=skill_name,
+            category=category or "unknown",
+            use_source="watch"
         )
-        self._timer.start()
+        ops_log.write(entry)
 
-    def _fire(self):
-        self._callback(self._pending)
-        self._pending.clear()
+    def on_change(_):
+        snapshot(init=False)
 
-def watch(skills_root: str):
-    handler = DebouncedHandler(lambda _: snapshot(init=False))
+    handler = DebouncedHandler(
+        snapshot_callback=on_change,
+        use_callback=on_use
+    )
     observer = Observer()
     observer.schedule(handler, skills_root, recursive=True)
     observer.start()
@@ -789,9 +877,21 @@ def trends(request: Request, days: int = 30):
     db: StatsDB = request.state.db
     return {"ok": True, "data": db.trends(days)}
 
+@router.get("/usage")
+def usage_trends(request: Request, days: int = 30):
+    """🔥 每日使用趋势。"""
+    db: StatsDB = request.state.db
+    return {"ok": True, "data": db.usage_trends(days)}
+
+@router.get("/top-uses")
+def top_uses(request: Request, n: int = 10):
+    """🔥 常用 Skills Top N。"""
+    db: StatsDB = request.state.db
+    return {"ok": True, "data": db.top_used_skills(n)}
+
 @router.get("/events")
 def events(request: Request, since: str | None = None, limit: int = 20):
-    """最近的操作事件。"""
+    """最近的操作事件（含 use 事件）。"""
     ops_log: OpsLog = request.state.ops_log
     return {"ok": True, "data": ops_log.tail(limit, since)}
 
