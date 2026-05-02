@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>{% block title %}Hermes Skill Stats{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/atom-one-dark.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<nav class="navbar">
+  <div class="navbar-inner">
+    <a href="/" class="logo">🛠️ HSS</a>
+    <div class="nav-links">
+      <a href="/" class="nav-link">Dashboard</a>
+      <a href="/skills" class="nav-link">Skills</a>
+    </div>
+    <div class="nav-right">
+      <span class="refresh-indicator" id="refresh-status">● Live</span>
+      <button class="btn-refresh" id="btn-refresh" title="Refresh now">↻</button>
+    </div>
+  </div>
+</nav>
+
+<main class="main-content">
+{% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <span>Hermes Skill Stats v1.0</span>
+</footer>
+
+<script>
+// ── 全局工具 ──────────────────────────────────
+const API = (path, params) => {
+  const url = '/api' + path + (params ? '?' + new URLSearchParams(params) : '');
+  return fetch(url).then(r => r.json());
+};
+
+// polling config (from server)
+let POLL_INTERVAL = {{ poll_interval | default(30) }} * 1000;
+let AUTO_REFRESH = {{ auto_refresh | default('true') }} === 'true';
+let refreshTimer = null;
+let countdownTimer = null;
+let lastRefresh = null;
+
+function formatTime(iso) {
+  if (!iso) return '-';
+  return iso.replace('T', ' ').replace('Z', '').slice(0, 19);
+}
+
+function formatShortTime(iso) {
+  if (!iso) return '-';
+  return iso.slice(11, 19);
+}
+
+function animateNumber(el, target) {
+  if (!el) return;
+  const current = parseInt(el.textContent) || 0;
+  if (current === target) return;
+  const step = Math.max(1, Math.abs(target - current) >> 3);
+  const next = current < target ? Math.min(current + step, target) : Math.max(current - step, target);
+  el.textContent = next;
+  if (next !== target) requestAnimationFrame(() => animateNumber(el, target));
+}
+
+document.getElementById('btn-refresh').addEventListener('click', () => {
+  if (typeof refreshDashboard === 'function') refreshDashboard();
+});
+
+{% block scripts %}{% endblock %}
+</script>
+</body>
+</html>

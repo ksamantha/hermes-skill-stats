@@ -1,5 +1,149 @@
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><title>{{ skill_name }}</title></head>
-<body><h1>{{ skill_name }}</h1><p>Skill detail coming in M6.</p></body>
-</html>
+{% extends "base.html" %}
+{% block title %}{{ skill_name }} — Hermes Skill Stats{% endblock %}
+{% block content %}
+
+<div class="card" style="margin-bottom:var(--gap-lg)">
+  <a href="/skills" style="font-size:13px;color:var(--text-muted)">← 返回列表</a>
+</div>
+
+<div id="detail-loading" style="text-align:center;padding:60px;color:var(--text-muted)">
+  <p>Loading...</p>
+</div>
+
+<div id="detail-content" style="display:none">
+  <div class="detail-header">
+    <div style="flex:1">
+      <h1 style="font-size:24px;margin-bottom:4px">📄 <span id="d-name"></span></h1>
+      <p id="d-desc" style="color:var(--text-secondary);margin-bottom:12px"></p>
+      <div class="detail-meta" id="d-meta"></div>
+      <div id="d-tags" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"></div>
+      <div id="d-related" style="margin-top:8px;font-size:12px;color:var(--text-muted)"></div>
+    </div>
+  </div>
+
+  <div class="detail-layout">
+    <div>
+      <div class="card" style="margin-bottom:var(--gap)">
+        <h3 style="margin-bottom:12px">📖 文档内容</h3>
+        <div class="md-content" id="d-content"></div>
+      </div>
+    </div>
+    <div>
+      <div class="card" style="margin-bottom:var(--gap)">
+        <h3 style="margin-bottom:12px">📊 统计</h3>
+        <table style="width:100%;font-size:13px;border-collapse:collapse">
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Created</td><td id="d-first-seen" style="font-family:var(--font-mono);text-align:right">-</td></tr>
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Last Update</td><td id="d-last-seen" style="font-family:var(--font-mono);text-align:right">-</td></tr>
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Creates</td><td id="d-creates" style="font-family:var(--font-mono);text-align:right">-</td></tr>
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Updates</td><td id="d-updates" style="font-family:var(--font-mono);text-align:right;color:var(--accent)">-</td></tr>
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Deletes</td><td id="d-deletes" style="font-family:var(--font-mono);text-align:right">-</td></tr>
+          <tr style="border-top:1px solid var(--border)"><td style="padding:6px 0;color:var(--text-muted)">Uses</td><td id="d-uses" style="font-family:var(--font-mono);text-align:right;color:var(--purple);font-weight:600">-</td></tr>
+          <tr><td style="padding:6px 0;color:var(--text-muted)">Last Used</td><td id="d-last-used" style="font-family:var(--font-mono);text-align:right">-</td></tr>
+        </table>
+      </div>
+
+      <div class="card" style="margin-bottom:var(--gap)">
+        <h3 style="margin-bottom:12px">📁 文件清单</h3>
+        <div id="d-files" style="font-size:13px;font-family:var(--font-mono)"></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-bottom:12px">📜 变更时间线</h3>
+        <div class="timeline" id="d-timeline"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% endblock %}
+{% block scripts %}
+<script>
+const skillName = "{{ skill_name }}";
+
+async function load() {
+  try {
+    const [detailRes, contentRes] = await Promise.all([
+      API('/skills/' + skillName),
+      API('/skills/' + skillName + '/content'),
+    ]);
+
+    if (!detailRes.ok) { showError(detailRes.error || 'Skill not found'); return; }
+
+    const d = detailRes.data;
+    const stat = d.stat;
+    const fm = d.frontmatter || {};
+
+    // 基本信息
+    document.getElementById('d-name').textContent = stat.name;
+    document.getElementById('d-desc').textContent = fm.description || stat.description || '';
+
+    // Meta 标签
+    const srcLabels = {bundled:'内置', 'bundled(modified)':'内置(已修改)', 'user-created':'用户自建'};
+    const srcClasses = {bundled:'source-bundled', 'bundled(modified)':'source-modified', 'user-created':'source-user'};
+    document.getElementById('d-meta').innerHTML =
+      `<span class="tag">${stat.category}</span>` +
+      (fm.version ? `<span class="tag">v${fm.version}</span>` : '') +
+      `<span class="tag ${srcClasses[stat.source]||''}">${srcLabels[stat.source]||stat.source}</span>`;
+
+    // Tags
+    if (fm.metadata?.hermes?.tags) {
+      document.getElementById('d-tags').innerHTML = '🏷️ ' + fm.metadata.hermes.tags.map(t => `<span class="tag">${t}</span>`).join(' ');
+    }
+    if (fm.metadata?.hermes?.related_skills) {
+      document.getElementById('d-related').innerHTML = '🔗 Related: ' +
+        fm.metadata.hermes.related_skills.map(r => `<a href="/skills/${r}">${r}</a>`).join(', ');
+    }
+
+    // 统计
+    document.getElementById('d-first-seen').textContent = formatTime(stat.first_seen);
+    document.getElementById('d-last-seen').textContent = formatTime(stat.last_seen);
+    document.getElementById('d-creates').textContent = stat.create_count;
+    document.getElementById('d-updates').textContent = stat.update_count;
+    document.getElementById('d-deletes').textContent = stat.delete_count;
+    document.getElementById('d-uses').textContent = stat.use_count;
+    document.getElementById('d-last-used').textContent = formatTime(stat.last_used);
+
+    // 文件清单
+    document.getElementById('d-files').innerHTML = d.files.map(f =>
+      `<div style="display:flex;justify-content:space-between;padding:2px 0">
+        <span>${f.path}</span>
+        <span style="color:var(--text-muted)">${f.size.toLocaleString()} B</span>
+      </div>`
+    ).join('');
+
+    // 文档内容
+    if (contentRes.ok) {
+      document.getElementById('d-content').innerHTML = contentRes.data.html;
+      setTimeout(() => hljs.highlightAll(), 50);
+    }
+
+    // 时间线
+    const eventsRes = await API('/events', { limit: 50 });
+    if (eventsRes.ok) {
+      const skillEvents = eventsRes.data.filter(e => e.skill === skillName);
+      const ops = {create:'Created',update:'Updated',delete:'Deleted',rename:'Renamed→'+skillName,init:'Initialized',use:'Used'};
+      document.getElementById('d-timeline').innerHTML = skillEvents.slice(0, 20).map(e =>
+        `<div class="timeline-item">
+          <span class="timeline-dot"></span>
+          <div class="timeline-time">${formatTime(e.ts)}</div>
+          <div class="timeline-msg">${ops[e.op]||e.op}</div>
+        </div>`
+      ).join('') || '<div style="color:var(--text-muted);font-size:13px;padding:10px 0">暂无变更记录</div>';
+    }
+
+    document.getElementById('detail-loading').style.display = 'none';
+    document.getElementById('detail-content').style.display = 'block';
+
+  } catch(e) {
+    showError('Failed to load skill detail');
+  }
+}
+
+function showError(msg) {
+  document.getElementById('detail-loading').innerHTML =
+    `<div style="color:var(--red);padding:40px">❌ ${msg}</div>`;
+}
+
+load();
+</script>
+{% endblock %}

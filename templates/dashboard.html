@@ -1,5 +1,250 @@
-<!DOCTYPE html>
-<html lang="en">
-<head><meta charset="UTF-8"><title>HSS Dashboard</title></head>
-<body><h1>Hermes Skill Stats</h1><p>Dashboard coming in M6.</p></body>
-</html>
+{% extends "base.html" %}
+{% block title %}Dashboard — Hermes Skill Stats{% endblock %}
+{% block content %}
+
+<div class="warning-banner" id="warning-banner">⚠ Connection lost — retrying...</div>
+
+<div id="stat-grid" class="stat-grid">
+  <div class="card stat-card"><div class="icon">📦</div><div class="number" id="stat-skills">-</div><div class="label">Skills</div></div>
+  <div class="card stat-card creates"><div class="icon">✨</div><div class="number" id="stat-creates">-</div><div class="label">Creates</div></div>
+  <div class="card stat-card updates"><div class="icon">🔄</div><div class="number" id="stat-updates">-</div><div class="label">Updates</div></div>
+  <div class="card stat-card deletes"><div class="icon">🗑️</div><div class="number" id="stat-deletes">-</div><div class="label">Deletes</div></div>
+  <div class="card stat-card uses"><div class="icon">🐝</div><div class="number" id="stat-uses">-</div><div class="label">Uses</div></div>
+</div>
+
+<div class="card chart-box">
+  <div class="chart-header">
+    <h3>📈 变更趋势</h3>
+    <div class="chart-tabs" id="change-tabs">
+      <button class="chart-tab" data-days="7">7天</button>
+      <button class="chart-tab active" data-days="30">30天</button>
+      <button class="chart-tab" data-days="90">90天</button>
+    </div>
+  </div>
+  <canvas id="changeChart" height="100"></canvas>
+</div>
+
+<div class="card chart-box">
+  <div class="chart-header">
+    <h3>📈 使用趋势</h3>
+    <div class="chart-tabs" id="usage-tabs">
+      <button class="chart-tab" data-days="7">7天</button>
+      <button class="chart-tab active" data-days="30">30天</button>
+      <button class="chart-tab" data-days="90">90天</button>
+    </div>
+  </div>
+  <canvas id="usageChart" height="80"></canvas>
+</div>
+
+<div class="row-3">
+  <div class="card">
+    <h3 style="margin-bottom:12px">🏆 变更活跃 Top 10</h3>
+    <ul class="rank-list" id="top-update"></ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-bottom:12px">🔥 常用 Skills</h3>
+    <ul class="rank-list" id="top-use"></ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-bottom:12px">📊 分类分布</h3>
+    <canvas id="categoryChart" height="200"></canvas>
+  </div>
+</div>
+
+<div class="card">
+  <h3 style="margin-bottom:12px">📋 最近事件</h3>
+  <div id="event-list"></div>
+</div>
+
+<div class="refresh-bar">
+  <span>上次刷新: <strong id="last-refresh">-</strong></span>
+  <div class="progress-track"><div class="progress-fill" id="progress-bar" style="width:0%"></div></div>
+  <span id="countdown-text"></span>
+</div>
+
+{% endblock %}
+{% block scripts %}
+<script>
+let changeChart, usageChart, categoryChart;
+let changeDays = 30, usageDays = 30;
+let failCount = 0;
+
+// ── 图表初始化 ──────────────────────────────
+function initCharts() {
+  changeChart = new Chart(document.getElementById('changeChart'), {
+    type: 'line',
+    data: { labels: [], datasets: [
+      { label: 'Creates', borderColor: '#10b981', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
+      { label: 'Updates', borderColor: '#06b6d4', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
+      { label: 'Deletes', borderColor: '#ef4444', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
+    ]},
+    options: {
+      responsive: true,
+      interaction: { intersect: false, mode: 'index' },
+      scales: {
+        x: { ticks: { color: '#64748b', maxTicksLimit: 10 }, grid: { color: 'rgba(30,45,61,0.3)' } },
+        y: { ticks: { color: '#64748b', stepSize: 1 }, grid: { color: 'rgba(30,45,61,0.3)' }, beginAtZero: true },
+      },
+      plugins: { legend: { labels: { color: '#94a3b8', usePointStyle: true, padding: 20 } } },
+    },
+  });
+
+  usageChart = new Chart(document.getElementById('usageChart'), {
+    type: 'line',
+    data: { labels: [], datasets: [
+      { label: 'Uses', borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,0.08)', tension: 0.3, fill: true, pointRadius: 0 },
+    ]},
+    options: {
+      responsive: true,
+      scales: {
+        x: { ticks: { color: '#64748b', maxTicksLimit: 10 }, grid: { color: 'rgba(30,45,61,0.3)' } },
+        y: { ticks: { color: '#64748b', stepSize: 1 }, grid: { color: 'rgba(30,45,61,0.3)' }, beginAtZero: true },
+      },
+      plugins: { legend: { labels: { color: '#94a3b8', usePointStyle: true } } },
+    },
+  });
+
+  categoryChart = new Chart(document.getElementById('categoryChart'), {
+    type: 'bar',
+    data: { labels: [], datasets: [
+      { label: 'Skills', backgroundColor: '#06b6d4', borderRadius: 4, borderSkipped: false },
+    ]},
+    options: {
+      indexAxis: 'y',
+      responsive: true,
+      scales: {
+        x: { ticks: { color: '#64748b' }, grid: { color: 'rgba(30,45,61,0.3)' } },
+        y: { ticks: { color: '#94a3b8' }, grid: { display: false } },
+      },
+      plugins: { legend: { display: false } },
+    },
+  });
+}
+
+// ── 刷新 Dashboard ──────────────────────────
+async function refreshDashboard() {
+  try {
+    const [statsRes, topRes, topUseRes, catRes, eventsRes] = await Promise.all([
+      API('/stats'), API('/skills?sort_by=update_count'), API('/top-uses?n=10'),
+      API('/skills'), API('/events?limit=20'),
+    ]);
+    failCount = 0;
+    document.getElementById('warning-banner').classList.remove('show');
+
+    // 统计卡片
+    const s = statsRes.data;
+    animateNumber(document.getElementById('stat-skills'), s.total_skills);
+    animateNumber(document.getElementById('stat-creates'), s.total_creates);
+    animateNumber(document.getElementById('stat-updates'), s.total_updates);
+    animateNumber(document.getElementById('stat-deletes'), s.total_deletes);
+    animateNumber(document.getElementById('stat-uses'), s.total_uses);
+
+    // 变更趋势
+    const trends = await API('/trends', { days: changeDays });
+    updateTrendChart(changeChart, trends.data, ['creates','updates','deletes']);
+
+    // 使用趋势
+    const usage = await API('/usage', { days: usageDays });
+    updateTrendChart(usageChart, usage.data, ['uses']);
+
+    // 变更 Top 10
+    renderRankList('top-update', topRes.data.slice(0, 10), 'update_count', 'updates');
+
+    // 使用 Top 10
+    renderRankList('top-use', topUseRes.data.slice(0, 10), 'use_count', 'uses');
+
+    // 分类分布
+    const cats = {};
+    catRes.data.forEach(r => { cats[r.category] = (cats[r.category] || 0) + 1; });
+    categoryChart.data.labels = Object.keys(cats);
+    categoryChart.data.datasets[0].data = Object.values(cats);
+    categoryChart.update('none');
+
+    // 事件列表
+    const ops = {create:'✨',update:'🔄',delete:'🗑️',rename:'🔀',init:'📸',use:'🐝'};
+    document.getElementById('event-list').innerHTML = eventsRes.data.slice(0, 20).map(e =>
+      `<div class="event-item">
+        <span class="event-dot ${e.op}"></span>
+        <span class="event-time">${formatShortTime(e.ts)}</span>
+        <span class="event-op">${ops[e.op]||''} ${e.op}</span>
+        <span class="event-name">${e.skill}</span>
+        <span style="color:var(--text-muted);font-size:11px">${e.category||''}</span>
+      </div>`
+    ).join('');
+
+    lastRefresh = Date.now();
+    document.getElementById('last-refresh').textContent = new Date().toLocaleTimeString();
+
+  } catch(e) {
+    failCount++;
+    if (failCount >= 3) {
+      document.getElementById('warning-banner').classList.add('show');
+    }
+  }
+}
+
+function updateTrendChart(chart, data, fields) {
+  chart.data.labels = data.map(d => d.date);
+  fields.forEach((f, i) => {
+    chart.data.datasets[i].data = data.map(d => d[f] || 0);
+  });
+  chart.update('none');
+}
+
+function renderRankList(id, items, countField, suffix) {
+  document.getElementById(id).innerHTML = items.map((r, i) =>
+    `<li class="rank-item">
+      <span class="rank-pos">${i+1}</span>
+      <span class="rank-name"><a href="/skills/${r.name}">${r.name}</a></span>
+      <span class="rank-count">${r[countField]||0} ${suffix}</span>
+    </li>`
+  ).join('');
+}
+
+// ── 图表 tab 切换 ───────────────────────────
+document.getElementById('change-tabs').addEventListener('click', e => {
+  if (!e.target.classList.contains('chart-tab')) return;
+  document.querySelectorAll('#change-tabs .chart-tab').forEach(t => t.classList.remove('active'));
+  e.target.classList.add('active');
+  changeDays = parseInt(e.target.dataset.days);
+  refreshDashboard();
+});
+document.getElementById('usage-tabs').addEventListener('click', e => {
+  if (!e.target.classList.contains('chart-tab')) return;
+  document.querySelectorAll('#usage-tabs .chart-tab').forEach(t => t.classList.remove('active'));
+  e.target.classList.add('active');
+  usageDays = parseInt(e.target.dataset.days);
+  refreshDashboard();
+});
+
+// ── 自动刷新 + 倒计时 ───────────────────────
+function startAutoRefresh() {
+  let remaining = POLL_INTERVAL;
+  const bar = document.getElementById('progress-bar');
+  const countdown = document.getElementById('countdown-text');
+
+  function tick() {
+    remaining -= 1000;
+    if (remaining <= 0) remaining = POLL_INTERVAL;
+    const pct = ((POLL_INTERVAL - remaining) / POLL_INTERVAL) * 100;
+    bar.style.width = pct + '%';
+    countdown.textContent = Math.ceil(remaining / 1000) + 's';
+  }
+
+  refreshTimer = setInterval(async () => {
+    remaining = POLL_INTERVAL;
+    await refreshDashboard();
+    bar.style.width = '0%';
+    countdown.textContent = (POLL_INTERVAL / 1000) + 's';
+  }, POLL_INTERVAL);
+
+  countdownTimer = setInterval(tick, 1000);
+  tick();
+}
+
+// ── 启动 ────────────────────────────────────
+initCharts();
+refreshDashboard();
+if (AUTO_REFRESH) startAutoRefresh();
+</script>
+{% endblock %}

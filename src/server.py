@@ -5,14 +5,13 @@ hss serve → uvicorn.run(app, ...)
 """
 
 from __future__ import annotations
-import os
-import subprocess
 from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse
+
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from src.config import load_config, AppConfig
 from src.log import OpsLog
@@ -23,13 +22,24 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 app = FastAPI(title="Hermes Skill Stats", version="1.0.0")
 
-# 静态文件 (挂载时目录不一定存在，在 serve 里确保)
-app.mount("/static", StaticFiles(directory=str(PROJECT_DIR / "static")),
-          name="static")
+# 静态文件
+static_dir = PROJECT_DIR / "static"
+static_dir.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
+# Jinja2 环境（手动创建，绕过 Starlette Jinja2Templates 兼容问题）
 templates_dir = PROJECT_DIR / "templates"
-templates = Jinja2Templates(directory=str(templates_dir)
-                            if templates_dir.exists() else str(PROJECT_DIR))
+templates_dir.mkdir(parents=True, exist_ok=True)
+_jinja_env = Environment(
+    loader=FileSystemLoader(str(templates_dir)),
+    autoescape=select_autoescape(["html"]),
+)
+
+
+def _render(name: str, context: dict) -> HTMLResponse:
+    """渲染 Jinja2 模板并返回 HTMLResponse。"""
+    tmpl = _jinja_env.get_template(name)
+    return HTMLResponse(tmpl.render(context))
 
 
 @app.middleware("http")
@@ -46,18 +56,32 @@ async def inject_state(request: Request, call_next):
 
 @app.get("/", response_class=HTMLResponse)
 async def dashboard_page(request: Request):
-    return templates.TemplateResponse("dashboard.html", {"request": request})
+    cfg = request.state.config
+    return _render("dashboard.html", {
+        "request": request,
+        "poll_interval": cfg.polling.interval_seconds,
+        "auto_refresh": str(cfg.polling.dashboard_auto_refresh).lower(),
+    })
 
 
 @app.get("/skills", response_class=HTMLResponse)
 async def skills_page(request: Request):
-    return templates.TemplateResponse("skills.html", {"request": request})
+    cfg = request.state.config
+    return _render("skills.html", {
+        "request": request,
+        "poll_interval": cfg.polling.interval_seconds,
+        "auto_refresh": str(cfg.polling.dashboard_auto_refresh).lower(),
+    })
 
 
 @app.get("/skills/{name}", response_class=HTMLResponse)
 async def skill_detail_page(request: Request, name: str):
-    return templates.TemplateResponse("skill_detail.html",
-                                      {"request": request, "skill_name": name})
+    cfg = request.state.config
+    return _render("skill_detail.html", {
+        "request": request, "skill_name": name,
+        "poll_interval": cfg.polling.interval_seconds,
+        "auto_refresh": str(cfg.polling.dashboard_auto_refresh).lower(),
+    })
 
 
 # ── API 路由（从 api.py 注册）──────────────────
@@ -70,10 +94,6 @@ app.include_router(api_router, prefix="/api")
 
 def serve(host: str = "127.0.0.1", port: int = 8742) -> None:
     """hss serve 命令入口。"""
-
-    # 确保模板目录存在
-    for d in [PROJECT_DIR / "templates", PROJECT_DIR / "static"]:
-        d.mkdir(parents=True, exist_ok=True)
 
     # 加载配置
     config = load_config()
