@@ -17,6 +17,3 @@ Strip AI-isms from text and add human voice.
 ## Common Pitfalls
 1. Don't over-humanize technical docs
 2. Preserve code blocks
-
-## New Section
-Updated content.
