@@ -149,37 +149,71 @@ class StatsDB:
                   ts, ts, entry.get("files", 0), entry.get("size_bytes", 0)))
 
         elif op == "update":
-            c.execute("""
-                UPDATE skills SET
-                    last_seen = ?,
-                    update_count = update_count + 1
-                WHERE name = ? AND platform = ? AND source_key = ?
-            """, (ts, skill, platform, source_key))
+            if source_key:
+                c.execute("""
+                    UPDATE skills SET
+                        last_seen = ?,
+                        update_count = update_count + 1
+                    WHERE name = ? AND platform = ? AND source_key = ?
+                """, (ts, skill, platform, source_key))
+            else:
+                c.execute("""
+                    UPDATE skills SET
+                        last_seen = ?,
+                        update_count = update_count + 1
+                    WHERE name = ? AND platform = ?
+                """, (ts, skill, platform))
 
         elif op == "delete":
-            c.execute("""
-                UPDATE skills SET
-                    is_active = 0,
-                    last_seen = ?,
-                    delete_count = delete_count + 1
-                WHERE name = ? AND platform = ? AND source_key = ?
-            """, (ts, skill, platform, source_key))
+            if source_key:
+                c.execute("""
+                    UPDATE skills SET
+                        is_active = 0,
+                        last_seen = ?,
+                        delete_count = delete_count + 1
+                    WHERE name = ? AND platform = ? AND source_key = ?
+                """, (ts, skill, platform, source_key))
+            else:
+                c.execute("""
+                    UPDATE skills SET
+                        is_active = 0,
+                        last_seen = ?,
+                        delete_count = delete_count + 1
+                    WHERE name = ? AND platform = ?
+                """, (ts, skill, platform))
 
         elif op == "rename":
-            c.execute("""
-                UPDATE skills SET
-                    name = ?,
-                    last_seen = ?
-                WHERE name = ? AND platform = ? AND source_key = ?
-            """, (skill, ts, entry["old_name"], platform, source_key))
+            if source_key:
+                c.execute("""
+                    UPDATE skills SET
+                        name = ?,
+                        last_seen = ?
+                    WHERE name = ? AND platform = ? AND source_key = ?
+                """, (skill, ts, entry["old_name"], platform, source_key))
+            else:
+                c.execute("""
+                    UPDATE skills SET
+                        name = ?,
+                        last_seen = ?
+                    WHERE name = ? AND platform = ?
+                """, (skill, ts, entry["old_name"], platform))
 
         elif op == "use":
-            c.execute("""
-                UPDATE skills SET
-                    use_count = use_count + 1,
-                    last_used = ?
-                WHERE name = ? AND platform = ? AND source_key = ?
-            """, (ts, skill, platform, source_key))
+            # 向后兼容：无 source_key 时仅匹配 name + platform
+            if source_key:
+                c.execute("""
+                    UPDATE skills SET
+                        use_count = use_count + 1,
+                        last_used = ?
+                    WHERE name = ? AND platform = ? AND source_key = ?
+                """, (ts, skill, platform, source_key))
+            else:
+                c.execute("""
+                    UPDATE skills SET
+                        use_count = use_count + 1,
+                        last_used = ?
+                    WHERE name = ? AND platform = ?
+                """, (ts, skill, platform))
             c.execute("""
                 INSERT INTO daily_usage (date, skill_name, platform, source_key, uses)
                 VALUES (?, ?, ?, ?, 1)

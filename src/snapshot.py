@@ -56,6 +56,9 @@ def snapshot(
     if config is None:
         config = _load_config_for_snapshot(skills_root)
 
+    # 使用传入的 data_dir 覆盖配置中的值（测试兼容）
+    config.data_dir = data_dir
+
     # 确定要处理的源
     # 如果传了 skills_root（向后兼容），强制使用单源 + 旧路径
     if skills_root:
