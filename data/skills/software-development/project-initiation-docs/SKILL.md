@@ -341,6 +341,8 @@ Wait for user to say "继续" / "调整" / "重来"
 
 **`_TemplateResponse` import is internal**: Starlette marks `_TemplateResponse` as private. Don't import it — use the public `TemplateResponse` class or render+HTMLResponse.
 
+**Nested `<script>` tags in Jinja2 templates with `{% block %}`**: Placing `{% block scripts %}` INSIDE a parent template's `<script>` tag causes child templates that inject their own `<script>...</script>` blocks to produce nested `<script>` tags in the rendered HTML. The browser HTML parser silently treats the inner `<script>` as text and the inner `</script>` as closing the outer script, discarding all child JavaScript. The symptom: page loads visually, but no interactive features work — `initCharts is not defined`, `refreshDashboard is not defined`, stat cards show `-` instead of numbers. Fix: keep `{% block scripts %}` OUTSIDE the `<script>` tag in the base template. Child templates should wrap their JavaScript in their own `<script>` block. Use two blocks: one inline `{% block scripts %}` for global helpers that need the parent `<script>` context, and `{% block extra_scripts %}{% endblock %}` placed after `</script>` for page-specific scripts that need their own `<script>` wrapper. Diagnosis method: call `document.querySelectorAll('script')` in browser console — if the count is unexpectedly low (e.g., 3 instead of 4 for dashboard.html), a nested-script-tag issue is likely.
+
 **Web backend (M5) execution order**: Implement server.py + api.py together since api routes are registered on the app defined in server.py. Stub the templates (minimal HTML) so the server can start and API endpoints can be curl-tested before building out the full frontend (M6).
 
 ---
