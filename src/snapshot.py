@@ -57,9 +57,8 @@ def snapshot(
         config = _load_config_for_snapshot(skills_root)
 
     # 确定要处理的源
-    # 如果传了 skills_root（向后兼容），强制使用单源模式
+    # 如果传了 skills_root（向后兼容），强制使用单源 + 旧路径
     if skills_root:
-        # 构造一个仅包含该路径的临时源
         keys = ["default"]
         config.sources = {
             "default": SkillSourceConfig(
@@ -73,6 +72,15 @@ def snapshot(
     else:
         keys = config.get_source_keys()
 
+    # 读取 bundled_manifest（向后兼容）
+    bundled_names: set[str] = set()
+    if skills_root:
+        bm = Path(skills_root) / ".bundled_manifest"
+        if bm.exists():
+            for line in bm.read_text().strip().split("\n"):
+                if ":" in line:
+                    bundled_names.add(line.split(":", 1)[0].strip())
+
     results: dict[str, Any] = {}
     for key in keys:
         src_cfg = config.get_source(key)
@@ -83,12 +91,18 @@ def snapshot(
 
         src = Path(src_cfg.skills_root).expanduser()
         data = Path(config.data_dir)
-        baseline_dir = data / "skills" / key
+
+        # 向后兼容：单源模式用 data/skills/（不含子目录）
+        if skills_root and key == "default":
+            baseline_dir = data / "skills"
+        else:
+            baseline_dir = data / "skills" / key
 
         if init:
             result = _init_snapshot(
                 src, baseline_dir, ops_log, stats_db,
                 src_cfg, source_key=key,
+                bundled_names=bundled_names,
             )
         else:
             result = _incremental_snapshot(
@@ -126,6 +140,7 @@ def _init_snapshot(
     src_cfg: SkillSourceConfig,
     *,
     source_key: str,
+    bundled_names: set[str] | None = None,
 ) -> dict[str, Any]:
     """首次运行：扫描全部 Skill，写入 init 日志，同步 SQLite，拷贝文件。"""
     if not src.exists():
@@ -133,14 +148,13 @@ def _init_snapshot(
 
     entries: list[LogEntry] = []
     now = _now()
+    bn = bundled_names or set()
 
     # 扫描
     if src_cfg.compact:
-        # 扁平结构（OpenClaw）
-        skills = _scan_flat(src, src_cfg, now, source_key)
+        skills = _scan_flat(src, src_cfg, now, source_key, bundled_names=bn)
     else:
-        # 层级结构（Hermes）
-        skills = _scan_hierarchical(src, src_cfg, now, source_key)
+        skills = _scan_hierarchical(src, src_cfg, now, source_key, bundled_names=bn)
 
     entries.extend(skills)
 
@@ -161,6 +175,10 @@ def _init_snapshot(
     commit_hash = _git_commit(baseline_dir.parent,
                               f"📸 Initial baseline [{source_key}]: {len(entries)} skills")
 
+    # 统计 bundled/user count（用于向后兼容）
+    bundled_count = sum(1 for e in entries if e.skill in bn)
+    user_count = len(entries) - bundled_count
+
     return {
         "empty": False,
         "changes": {e.skill: {"action": "init", "category": e.category,
@@ -168,6 +186,8 @@ def _init_snapshot(
                      for e in entries},
         "entries": len(entries),
         "commit": commit_hash,
+        "bundled_count": bundled_count,
+        "user_count": user_count,
     }
 
 
@@ -176,9 +196,11 @@ def _scan_hierarchical(
     src_cfg: SkillSourceConfig,
     now: str,
     source_key: str,
+    bundled_names: set[str] | None = None,
 ) -> list[LogEntry]:
     """层级结构扫描（Hermes）：skill_root/<cat>/<name>/SKILL.md"""
     entries: list[LogEntry] = []
+    bn = bundled_names or set()
     for cat_dir in sorted(src.iterdir()):
         if not cat_dir.is_dir() or cat_dir.name.startswith("."):
             continue
@@ -186,7 +208,8 @@ def _scan_hierarchical(
             if not skill_dir.is_dir() or skill_dir.name.startswith("."):
                 continue
             entry = _make_init_entry(skill_dir, cat_dir.name,
-                                     src_cfg, now, source_key)
+                                     src_cfg, now, source_key,
+                                     bundled_names=bn)
             entries.append(entry)
     return entries
 
@@ -196,6 +219,7 @@ def _scan_flat(
     src_cfg: SkillSourceConfig,
     now: str,
     source_key: str,
+    bundled_names: set[str] | None = None,
 ) -> list[LogEntry]:
     """扁平结构扫描（OpenClaw）：skill_root/<name>/SKILL.md"""
     entries: list[LogEntry] = []
@@ -204,7 +228,6 @@ def _scan_flat(
             continue
         if not (child / "SKILL.md").exists():
             continue
-        # 统一分类为 src_cfg.platform
         entry = _make_init_entry(child, src_cfg.platform,
                                  src_cfg, now, source_key)
         entries.append(entry)
@@ -217,6 +240,7 @@ def _make_init_entry(
     src_cfg: SkillSourceConfig,
     now: str,
     source_key: str,
+    bundled_names: set[str] | None = None,
 ) -> LogEntry:
     """为单个 skill 构建 init 日志条目。"""
     skill_name = skill_dir.name
@@ -227,9 +251,14 @@ def _make_init_entry(
             file_count += 1
             total_size += f.stat().st_size
 
-    source_label = src_cfg.platform
-    if src_cfg.platform == "legacy":
+    # 来源判断：bundled_manifest 匹配 vs 通用标签
+    bn = bundled_names or set()
+    if skill_name in bn:
+        source_label = "bundled"
+    elif src_cfg.platform == "legacy" or src_cfg.platform == "hermes":
         source_label = "user-created"
+    else:
+        source_label = src_cfg.platform
 
     return LogEntry(
         ts=now,
@@ -314,6 +343,10 @@ def _detect_renames(
 
     for old_name, old_info in deleted.items():
         old_cat = old_info.get("category", "unknown")
+        # 如果 category 未知，尝试从基线目录查找
+        if old_cat == "unknown":
+            old_cat = _find_category(baseline_dir, old_name)
+
         for new_name, new_info in created.items():
             new_cat = new_info.get("category", "unknown")
 
@@ -321,22 +354,33 @@ def _detect_renames(
                     and old_cat != new_cat:
                 continue
 
-            old_md = baseline_dir / old_cat / old_name / "SKILL.md"
-            new_md = src / new_cat / new_name / "SKILL.md"
-            # 扁平结构兼容
-            if not old_md.exists():
-                old_md = baseline_dir / old_name / "SKILL.md"
-            if not new_md.exists():
-                new_md = src / new_name / "SKILL.md"
+            # 尝试多种路径组合
+            old_md = None
+            for candidate in [
+                baseline_dir / old_cat / old_name / "SKILL.md",
+                baseline_dir / old_name / "SKILL.md",
+            ]:
+                if candidate.exists():
+                    old_md = candidate
+                    break
 
-            if old_md.exists() and new_md.exists():
+            new_md = None
+            for candidate in [
+                src / new_cat / new_name / "SKILL.md",
+                src / new_name / "SKILL.md",
+            ]:
+                if candidate.exists():
+                    new_md = candidate
+                    break
+
+            if old_md and new_md:
                 sim = SequenceMatcher(None,
                                       old_md.read_text(),
                                       new_md.read_text()).ratio()
                 if sim >= threshold:
                     old_info["action"] = "rename"
                     old_info["new_name"] = new_name
-                    old_info["category"] = new_cat
+                    old_info["category"] = new_cat if new_cat != "unknown" else old_cat
                     del changes[new_name]
                     break
 
