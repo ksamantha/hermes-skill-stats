@@ -26,3 +26,7 @@ Thumbs.db
 data/stats.db
 data/stats.db-shm
 data/stats.db-wal
+
+# Deployment
+deploy.log
+.hss_pids

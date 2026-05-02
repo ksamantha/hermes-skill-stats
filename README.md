@@ -88,6 +88,38 @@
 
 ---
 
+## 一键部署 🚀
+
+```bash
+# 完整部署（环境检查 → 安装依赖 → 测试 → 快照 → 启动 → 健康检查）
+python scripts/deploy.py
+
+# 或使用 shell 入口
+bash scripts/deploy.sh
+
+# 自定义端口
+python scripts/deploy.py --port 8080
+
+# 快速模式（已有环境时跳过测试和依赖安装）
+python scripts/deploy.py --fast
+
+# 不启动文件监听（仅启动 Dashboard）
+python scripts/deploy.py --no-watch
+```
+
+部署脚本会：
+1. 🔍 **环境检查** — Python/pip/git/venv 版本及可用性
+2. 📦 **安装依赖** — 创建 .venv → pip install -e ".[dev]"
+3. 🧪 **运行测试** — 92 个测试全部通过才继续
+4. 📸 **初始化快照** — `hss snapshot --init` 建立基线
+5. 🚀 **启动服务** — hss watch（后台）+ hss serve（后台）
+6. ✅ **健康检查** — 确认 API 正常响应后输出 URL
+
+端口被占用时自动检测：若是已有 hss 实例则复用，其他服务占用则尝试备用端口。
+部署日志保存到 `deploy.log`，按 `Ctrl+C` 优雅停止所有服务。
+
+---
+
 ## 快速开始
 
 ```bash
@@ -138,7 +170,10 @@ hermes-skill-stats/
 │   └── skill_detail.html    # Skill 详情页
 ├── static/app.css           # 全局样式 (~350 行)
 ├── tests/                   # 测试 (92 个用例, 8 个文件)
-├── scripts/verify.py        # 端到端验证脚本
+├── scripts/                 # 工具脚本
+│   ├── deploy.py            # 一键部署脚本（核心）
+│   ├── deploy.sh            # 部署入口（shell 封装）
+│   └── verify.py            # 端到端验证脚本
 ├── data/skills/             # Skills 文件镜像 (Git 追踪)
 ├── data/stats.db            # SQLite 数据库 (gitignored)
 ├── config.yaml              # 默认配置
