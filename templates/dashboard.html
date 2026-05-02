@@ -74,9 +74,9 @@ function initCharts() {
   changeChart = new Chart(document.getElementById('changeChart'), {
     type: 'line',
     data: { labels: [], datasets: [
-      { label: 'Creates', borderColor: '#10b981', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
-      { label: 'Updates', borderColor: '#06b6d4', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
-      { label: 'Deletes', borderColor: '#ef4444', backgroundColor: 'transparent', tension: 0.3, pointRadius: 0 },
+      { label: 'Creates', borderColor: '#10b981', backgroundColor: 'transparent', tension: 0.3, pointRadius: 3, pointHoverRadius: 5 },
+      { label: 'Updates', borderColor: '#06b6d4', backgroundColor: 'transparent', tension: 0.3, pointRadius: 3, pointHoverRadius: 5 },
+      { label: 'Deletes', borderColor: '#ef4444', backgroundColor: 'transparent', tension: 0.3, pointRadius: 3, pointHoverRadius: 5 },
     ]},
     options: {
       responsive: true,
@@ -92,7 +92,7 @@ function initCharts() {
   usageChart = new Chart(document.getElementById('usageChart'), {
     type: 'line',
     data: { labels: [], datasets: [
-      { label: 'Uses', borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,0.08)', tension: 0.3, fill: true, pointRadius: 0 },
+      { label: 'Uses', borderColor: '#a855f7', backgroundColor: 'rgba(168,85,247,0.08)', tension: 0.3, fill: true, pointRadius: 4, pointHoverRadius: 6 },
     ]},
     options: {
       responsive: true,
