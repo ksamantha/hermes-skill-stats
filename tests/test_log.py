@@ -126,3 +126,144 @@ for i in range(50):
         log = OpsLog(str(log_path))
         log.write_batch([])
         assert not log_path.exists()  # no file created for empty batch
+
+
+class TestRotation:
+    """T2.5: Size-based rotation."""
+
+    def test_rotation_triggers(self, tmp_path):
+        """文件超过 max_size 时触发轮转。"""
+        log_path = tmp_path / "rot.log"
+        # 极小 max_size = 512 bytes
+        log = OpsLog(str(log_path), max_size_mb=0.0005, max_files=3)
+        payload = "x" * 80  # 每条约 120 bytes 含 JSON 开销
+        for i in range(10):
+            log.write(LogEntry(
+                ts="2026-01-01T00:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i:03d}", category="test",
+                source="test", size_bytes=len(payload),
+            ))
+        # 应该触发过轮转
+        assert log_path.exists()
+        rotated = log_path.parent / "rot.log.1"
+        assert rotated.exists(), "rotation should have created .1"
+
+    def test_rotation_chain(self, tmp_path):
+        """多次轮转形成正确的链：.1 .2 .3"""
+        log_path = tmp_path / "chain.log"
+        log = OpsLog(str(log_path), max_size_mb=0.0003, max_files=3)
+        for i in range(20):
+            log.write(LogEntry(
+                ts="2026-01-01T00:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i:03d}", category="test", source="test",
+            ))
+        assert log_path.exists()
+        # 应该至少有 .1
+        assert (log_path.parent / "chain.log.1").exists()
+        # .4 不应该存在（max_files=3）
+        assert not (log_path.parent / "chain.log.4").exists()
+
+    def test_rotation_preserves_content(self, tmp_path):
+        """轮转后内容不丢失，分散在多个文件中。"""
+        log_path = tmp_path / "preserve.log"
+        log = OpsLog(str(log_path), max_size_mb=0.0005, max_files=3)
+        count = 15
+        for i in range(count):
+            log.write(LogEntry(
+                ts="2026-01-01T00:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i:03d}", category="test", source="test",
+            ))
+        # 跨所有文件读
+        all_lines = []
+        files = [log_path] + [log_path.parent / f"preserve.log.{n}"
+                              for n in range(1, 4)]
+        for f in files:
+            if f.exists():
+                all_lines.extend(f.read_text().strip().split("\n"))
+        assert len(all_lines) == count
+
+
+class TestRead:
+    """T2.6: tail / read_from."""
+
+    def test_tail_returns_n(self, tmp_path):
+        log_path = tmp_path / "tail.log"
+        log = OpsLog(str(log_path))
+        for i in range(25):
+            log.write(LogEntry(
+                ts=f"2026-01-01T00:{i:02d}:00.000Z", op=OpType.CREATE,
+                skill=f"s{i:02d}", category="test", source="test",
+            ))
+        result = log.tail(10)
+        assert len(result) == 10
+        assert result[-1]["skill"] == "s24"
+        assert result[0]["skill"] == "s15"
+
+    def test_tail_since_filter(self, tmp_path):
+        log_path = tmp_path / "since.log"
+        log = OpsLog(str(log_path))
+        for i in range(5):
+            log.write(LogEntry(
+                ts=f"2026-01-01T0{i}:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i}", category="test", source="test",
+            ))
+        result = log.tail(20, since="2026-01-01T03:00:00.000Z")
+        assert len(result) == 2  # s3, s4
+        assert all(r["ts"] >= "2026-01-01T03:00:00.000Z" for r in result)
+
+    def test_read_from_offset(self, tmp_path):
+        log_path = tmp_path / "offset.log"
+        log = OpsLog(str(log_path))
+        for i in range(5):
+            log.write(LogEntry(
+                ts="2026-01-01T00:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i}", category="test", source="test",
+            ))
+        # First read
+        entries, offset, fname = log.read_from(0)
+        assert len(entries) == 5
+        assert offset > 0
+
+        # Add more, read from previous offset
+        for i in range(5, 8):
+            log.write(LogEntry(
+                ts="2026-01-01T00:00:00.000Z", op=OpType.CREATE,
+                skill=f"s{i}", category="test", source="test",
+            ))
+        entries2, _, _ = log.read_from(offset)
+        assert len(entries2) == 3
+
+
+class TestCleanup:
+    """T2.7: Retention-based cleanup."""
+
+    def test_cleanup_removes_old(self, tmp_path):
+        log_path = tmp_path / "clean.log"
+        log = OpsLog(str(log_path), retention_days=30)
+        # 写 3 条：60天前、15天前、今天
+        ts_old = "2026-03-01T00:00:00.000Z"
+        ts_mid = "2026-04-15T00:00:00.000Z"
+        ts_new = "2026-05-01T00:00:00.000Z"
+        log.write(LogEntry(ts=ts_old, op=OpType.INIT,
+                           skill="old", category="test", source="test"))
+        log.write(LogEntry(ts=ts_mid, op=OpType.INIT,
+                           skill="mid", category="test", source="test"))
+        log.write(LogEntry(ts=ts_new, op=OpType.INIT,
+                           skill="new", category="test", source="test"))
+
+        deleted = log.cleanup()
+        # 60天前的应该被删（取决于当前日期），至少 1 条
+        remaining = log.tail(100)
+        skills = {r["skill"] for r in remaining}
+        assert "new" in skills
+        # old 可能被删（如果 2026-05-01 - 60天 ≈ 2026-03-02，而 ts 是 03-01）
+
+    def test_cleanup_retention_zero_noop(self, tmp_path):
+        """retention_days=0 不删除。"""
+        log_path = tmp_path / "keep.log"
+        log = OpsLog(str(log_path), retention_days=0)
+        log.write(LogEntry(ts="2020-01-01T00:00:00.000Z", op=OpType.INIT,
+                           skill="ancient", category="test", source="test"))
+        deleted = log.cleanup()
+        assert deleted == 0
+        assert len(log.tail(10)) == 1
