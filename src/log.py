@@ -37,6 +37,9 @@ class LogEntry:
     skill: str
     category: str
 
+    # 🔥 v1.0.1: 平台标识
+    platform: str | None = None  # "hermes" | "openclaw" | "legacy"
+
     # create / init
     source: str | None = None
     files: int | None = None
@@ -50,7 +53,7 @@ class LogEntry:
     old_name: str | None = None
 
     # use
-    use_source: str | None = None  # "watch" | "manual"
+    use_source: str | None = None  # "watch" | "manual" | "plugin"
 
     def to_json(self) -> str:
         """序列化为单行 JSON。None 不出现在输出中。"""
@@ -58,8 +61,8 @@ class LogEntry:
             "ts": self.ts, "op": self.op.value,
             "skill": self.skill, "category": self.category,
         }
-        for key in ("source", "files", "size_bytes", "changed_files",
-                     "diff_bytes", "old_name", "use_source"):
+        for key in ("platform", "source", "files", "size_bytes",
+                     "changed_files", "diff_bytes", "old_name", "use_source"):
             v = getattr(self, key)
             if v is not None:
                 d[key] = v
