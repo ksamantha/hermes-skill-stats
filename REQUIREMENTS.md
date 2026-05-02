@@ -155,9 +155,9 @@ hss stats --top 10                 # Top N
 
 1. 修改类事件：防抖 500ms，合并后执行增量快照（→ 写变更日志 → 同步 SQLite）
 2. **读取类事件**：检测到 SKILL.md 被读取时，写入 `op="use"` 日志
-   - 自带去重：同一 Skill + 同一 5 分钟窗口内只记录 1 次
-   - 这保证每个 Hermes 会话中每个 Skill 最多被计 `use` 一次
-   - ⚠️ `use` 事件是**近似值**（会话级粒度），非精确调用次数
+   - 防抖 1 秒：只合并同一 I/O 操作被文件系统多次报告的噪音，不做语义去重
+   - 每次检测到 SKILL.md 读取就记录——**尽量多计，不主动丢弃**
+   - ⚠️ Hermes Agent 在同一会话内对已缓存的 Skill 不会重新读取文件，因此 IN_ACCESS 无法捕捉缓存命中。但这不意味着应该主动做语义去重——能计到的全部计到
 
 **优先级**：提升至 **P1**（日志系统的实时数据入口）
 
@@ -278,7 +278,7 @@ hss serve --host 0.0.0.0   # ⚠️ 安全警告
 - 不是文件变更事件——SKILL.md 内容没有变化
 - 而是 Hermes Agent **读取了 SKILL.md**（即 `skill_view(name)` 被调用）
 - 由 `hss watch` 的 IN_ACCESS 监听自动检测，或 `hss track-use <name>` 手动记录
-- 自带 5 分钟窗口去重：同一 Skill 在同一窗口内无论被读取多少次，只产生 1 条 `use` 日志
+- 1 秒防抖消除 I/O 噪音，不做语义去重：能计到的全部计入
 
 **日志写入**：
 - 所有写入操作由 `hss snapshot` 和 `hss watch` 触发
@@ -365,7 +365,7 @@ CREATE TABLE IF NOT EXISTS skills (
     create_count INTEGER DEFAULT 0,
     update_count INTEGER DEFAULT 0,
     delete_count INTEGER DEFAULT 0,
-    use_count    INTEGER DEFAULT 0,  -- 🔥 使用次数（会话级近似）
+    use_count    INTEGER DEFAULT 0,  -- 🔥 使用次数（文件读取级）
     last_used    TEXT,               -- 最后一次使用时间
     is_active   INTEGER DEFAULT 1    -- 0=已删除
 );
@@ -645,10 +645,10 @@ font-family:
 #### 数据来源（双通道）
 
 ```
-通道 A: 自动检测 (精度: ~会话级)
+通道 A: 自动检测 (精度: 文件读取级)
   hss watch ──IN_ACCESS──▶ SKILL.md 被读取
                               │
-                    5 分钟窗口去重
+                      1 秒防抖（去 I/O 噪音）
                               │
                             op="use"
                           source="watch"
@@ -663,17 +663,19 @@ font-family:
                           source="manual"
 ```
 
-#### 为什么 `use` 是近似值而非精确次数
+#### 精度说明
 
-| 场景 | 实际发生 | IN_ACCESS 检测结果 | 影响 |
-|------|----------|-------------------|------|
-| 同一会话中首次 `skill_view("X")` | 读取文件 | ✅ 检测到 1 次 | 正确 |
-| 同一会话中第二次 `skill_view("X")` | 内存缓存，不读文件 | ❌ 未检测到 | 漏计 |
-| 5 分钟内多次 IN_ACCESS | 同窗口去重 | 只计 1 次 | 被合并 |
-| 新会话中再次 `skill_view("X")` | 重新读取文件 | ✅ 检测到 1 次 | 正确 |
-| `hss track-use X` | 人为调用 | — | 精确 |
+`use_count` 统计的是**SKILL.md 文件被读取的次数**（文件系统级），而非 Hermes Agent `skill_view()` 的精确调用次数。两者之间有差距，但方向一致——被频繁使用的 Skill，其文件被读取的次数也必然更高。
 
-> **结论**：`use_count` 是「会话使用次数」的近似——每个 Skill 在每个 Hermes 会话中最多被计数 1 次。这实际上是一个**更有意义的指标**：它衡量的是"这个 Skill 在多少个会话中被需要"，而非"在会话中被反复调用了多少次"。
+| 场景 | Hermes 实际行为 | IN_ACCESS 检测结果 |
+|------|----------------|-------------------|
+| 新会话中首次 `skill_view("X")` | 读取 SKILL.md | ✅ 检测到，use_count +1 |
+| 同一会话中再次 `skill_view("X")` | 内存缓存命中，不读文件 | ❌ 漏计（Hermes 缓存导致） |
+| 同一 I/O 操作被 OS 多次报告 IN_ACCESS | 噪音 | ✅ 1 秒防抖合并 |
+| 新会话中再次 `skill_view("X")` | 重新读取文件 | ✅ 检测到，use_count +1 |
+| `hss track-use X` | 人为调用 | ✅ 精确 |
+
+> **设计原则**：在 IN_ACCESS 层面**尽量多计，不主动丢弃**。只做 1 秒防抖消除 I/O 噪音，不做任何语义层去重。Hermes 缓存的漏计是文件系统检测的固有局限，由 `hss track-use` 手动通道补充。
 
 #### CLI 命令
 
@@ -703,7 +705,7 @@ hss stats --top-uses 10       # 🔥 常用 Skills 排名
 
 #### 验收标准
 - [ ] IN_ACCESS 检测到 SKILL.md 读取 → 产生 `use` 日志
-- [ ] 5 分钟窗口去重正确
+- [ ] 1 秒防抖去 I/O 噪音正确
 - [ ] `hss track-use <name>` 手动记录正确
 - [ ] SQLite `use_count` + `daily_usage` 正确同步
 - [ ] Dashboard 使用排名数据准确
@@ -836,4 +838,4 @@ Web 后端（pip install）:
 | 事件日志 | **JSONL + fcntl 文件锁** | 人类可读、易处理、并发安全 |
 | CSS | **纯 CSS3 + 变量** | 零构建、高可维护 |
 | 实时方案 | **轮询 (setInterval)** | 简单可靠 |
-| 使用检测 | **inotify IN_ACCESS + 5分钟去重** | 无侵入、会话级近似 |
+| 使用检测 | **inotify IN_ACCESS + 1秒防抖** | 无侵入、文件读取级，尽量多计 |

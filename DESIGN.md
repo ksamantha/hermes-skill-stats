@@ -378,7 +378,7 @@ CREATE TABLE IF NOT EXISTS skills (
     create_count INTEGER DEFAULT 0,
     update_count INTEGER DEFAULT 0,
     delete_count INTEGER DEFAULT 0,
-    use_count    INTEGER DEFAULT 0,  -- 🔥 v2: 使用次数（会话级近似）
+    use_count    INTEGER DEFAULT 0,  -- 🔥 v2: 使用次数（文件读取级）
     last_used    TEXT,               -- 🔥 v2: 最后使用时间
     is_active    INTEGER DEFAULT 1
 );
@@ -697,7 +697,7 @@ from watchdog.events import FileSystemEventHandler
 class DebouncedHandler(FileSystemEventHandler):
     """分通道处理：IN_ACCESS → 使用事件 | IN_MODIFY/IN_CLOSE_WRITE → 变更事件"""
     MODIFY_DEBOUNCE_MS = 500
-    ACCESS_DEBOUNCE_MS = 300_000  # 🔥 5 分钟窗口去重
+    ACCESS_DEBOUNCE_MS = 1_000   # 🔥 1 秒防抖：合并同一 I/O 操作的重复事件
 
     def __init__(self, snapshot_callback, use_callback):
         self._snapshot = snapshot_callback
@@ -706,7 +706,7 @@ class DebouncedHandler(FileSystemEventHandler):
         self._modify_pending: set = set()
         self._access_timer: threading.Timer | None = None
         self._access_pending: set = set()
-        self._access_history: dict[str, float] = {}  # 🔥 skill → last logged timestamp
+        self._access_last: dict[str, float] = {}  # 🔥 path → last logged timestamp (1s noise gate)
 
     def on_any_event(self, event):
         path = event.src_path
@@ -725,11 +725,11 @@ class DebouncedHandler(FileSystemEventHandler):
             self._modify_timer.start()
 
         elif event.event_type == "IN_ACCESS":
-            # 🔥 使用事件 → 5 分钟窗口去重
+            # 🔥 使用事件 → 1 秒防抖（消除 I/O 噪音，不做语义去重）
             now = time.time()
-            last = self._access_history.get(path, 0)
+            last = self._access_last.get(path, 0)
             if now - last >= self.ACCESS_DEBOUNCE_MS / 1000:
-                self._access_history[path] = now
+                self._access_last[path] = now
                 skill_name = self._extract_skill_name(path)
                 self._use(skill_name)
 
