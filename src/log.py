@@ -66,3 +66,87 @@ class LogEntry:
             if value is not None:
                 d[field_name] = value
         return json.dumps(d, ensure_ascii=False)
+
+
+# ──────────────────────────────────────────────────
+#  OpsLog — JSONL 日志文件管理
+# ──────────────────────────────────────────────────
+
+import fcntl
+import os
+from pathlib import Path
+
+
+class OpsLog:
+    """JSONL 操作日志。线程/进程安全（fcntl.flock 排他锁）。
+
+    使用方式：
+      log = OpsLog(config.log)
+      log.write(entry)         # 单条写入
+      log.write_batch(entries) # 批量写入
+    """
+
+    def __init__(self, path: str, max_size_mb: int = 10, max_files: int = 5,
+                 retention_days: int = 90):
+        self.path = Path(path)
+        self.max_size = max_size_mb * 1024 * 1024
+        self.max_files = max_files
+        self.retention_days = retention_days
+        self._lock_fd: int | None = None
+
+    # ── 写入 API ───────────────────────────────
+
+    def write(self, entry: LogEntry) -> None:
+        """追加一条日志。自动检查轮转。"""
+        self._acquire_lock()
+        try:
+            self._rotate_if_needed()
+            self._append(entry.to_json() + "\n")
+        finally:
+            self._release_lock()
+
+    def write_batch(self, entries: list[LogEntry]) -> None:
+        """批量写入（初始基线时使用）。单次加锁，逐条 fsync。"""
+        if not entries:
+            return
+        self._acquire_lock()
+        try:
+            for e in entries:
+                self._rotate_if_needed()
+                self._append(e.to_json() + "\n")
+        finally:
+            self._release_lock()
+
+    # ── 轮转 API（骨架，T2.5 实现）──────────────
+
+    def _rotate_if_needed(self) -> None:
+        """size-based rotation。当前文件超过 max_size 时触发。"""
+        if self.path.exists() and self.path.stat().st_size >= self.max_size:
+            self._rotate()
+
+    def _rotate(self) -> None:
+        """占位——T2.5 实现。"""
+        pass
+
+    # ── 内部 ────────────────────────────────────
+
+    def _acquire_lock(self) -> None:
+        """fcntl.flock 排他锁。锁文件独立于日志文件。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(self.path) + ".lock")
+        self._lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        fcntl.flock(self._lock_fd, fcntl.LOCK_EX)
+
+    def _release_lock(self) -> None:
+        """释放锁并关闭锁文件描述符。"""
+        if self._lock_fd is not None:
+            fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            os.close(self._lock_fd)
+            self._lock_fd = None
+
+    def _append(self, line: str) -> None:
+        """写入一行并 fsync 到磁盘。"""
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
