@@ -107,20 +107,27 @@ python scripts/deploy.py --fast
 python scripts/deploy.py --no-watch
 ```
 
-部署脚本会：
-1. 🔍 **环境检查** — Python/pip/git/venv 版本及可用性
-2. 📦 **安装依赖** — 创建 .venv → pip install -e ".[dev]"
-3. 🧪 **运行测试** — 92 个测试全部通过才继续
-4. 📸 **初始化快照** — `hss snapshot --init` 建立基线
-5. 🚀 **启动服务** — hss watch（后台）+ hss serve（后台）
-6. ✅ **健康检查** — 确认 API 正常响应后输出 URL
+部署脚本会完成以下工作：
 
-端口被占用时自动检测：若是已有 hss 实例则复用，其他服务占用则尝试备用端口。
+```
+🔍 环境检查 → 📦 安装依赖 → 🧪 运行测试 → 📸 初始化快照 → 🚀 启动服务 → ✅ 健康检查
+```
+
+- **环境检查** — 验证 Python 3.10+ / pip / git / venv
+- **安装依赖** — 创建 .venv → `pip install -e ".[dev]"`
+- **运行测试** — `pytest` 92 个用例全部通过后才继续
+- **初始化快照** — `hss snapshot --init` 建立基线，已有基线则增量更新
+- **启动服务** — 文件监听 (hss watch) + Web Dashboard (hss serve)
+- **健康检查** — 轮询 `/api/health`，确认正常后输出访问 URL
+
+端口冲突时自动处理：已有 hss 实例则复用，其他服务占用则尝试备用端口。
 部署日志保存到 `deploy.log`，按 `Ctrl+C` 优雅停止所有服务。
 
 ---
 
-## 快速开始
+## 手动安装（备选）
+
+如果偏好分步操作或需要二次开发：
 
 ```bash
 # 安装
