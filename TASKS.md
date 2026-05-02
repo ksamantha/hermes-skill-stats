@@ -712,3 +712,417 @@ T3.3 + T7.2 ── T7.1 (watcher) ── T7.2 (integration) ── T7.3 (entry p
 - 任务依赖关系见上文依赖图——标有依赖的任务必须按顺序执行
 - 同一阶段内无依赖关系的任务可以并行
 - M2 是最关键阶段（日志+DB），建议优先完成并通过全部测试再进入 M3
+
+---
+
+# v1.0.1 双平台支持
+
+> 在 v1.0.0 已完成的基础上，扩展为双平台（Hermes + OpenClaw）支持的版本。
+
+## 里程碑总览
+
+| 里程碑 | 任务数 | 检查点 | 产出 |
+|--------|--------|--------|------|
+| **M8** 多源配置体系 | 5 (T8.1–T8.5) | 🏁 检查点 M8 | config.py 多源模式 + LogEntry platform + Schema v3 + DB 查询过滤 + 源路由 |
+| **M9** OpenClaw 平台适配 | 4 (T9.1–T9.4) | 🏁 检查点 M9 | snapshot/watcher/diff 多源循环 + flat scanner + symlink 解析 |
+| **M10** OpenClaw Hook 插件 | 3 (T10.1–T10.3) | 🏁 检查点 M10 | hss-skill-tracker 插件 + handler + 集成测试 |
+| **M11** CLI + Dashboard 平台筛选 | 4 (T11.1–T11.4) | 🏁 检查点 M11 | --platform 参数 + API 过滤 + 前端切换器 |
+| **M12** 集成测试 + v1.0.1 发布 | 3 (T12.1–T12.3) | 🏁 检查点 M12 | 跨平台 E2E 测试 + Schema 迁移 + v1.0.1 发布 |
+
+---
+
+## 阶段 M8：多源配置体系
+
+### T8.1 — 配置系统 `src/config.py` 多源模式
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 新增 `SkillSourceConfig` dataclass + `AppConfig.sources` 字段 + `load_config()` 多源加载 + 向后兼容（单 `skills_root` 自动转为 legacy 源） |
+| **产出文件** | `src/config.py` |
+| **完成标准** | 1. `SkillSourceConfig` 包含 label/skills_root/category_provider/manifest/platform/compact/watch_enabled/readonly/resolve_symlinks 全部字段<br>2. 提供 `sources` 配置 → 加载为 `dict[str, SkillSourceConfig]`<br>3. 不提供 `sources` 但提供 `skills_root` → 自动构造单 legacy 源<br>4. 既不提供 `sources` 也不提供 `skills_root` → 使用默认值构造 legacy 源<br>5. `AppConfig.get_source_keys()` 返回所有源 key<br>6. `AppConfig.get_source(key)` 返回对应 `SkillSourceConfig`
+7. `AppConfig.active_platforms` 返回去重后的平台列表 |
+| **测试方法** | `tests/test_config.py`：<br>1. 用 `tmp_path` 创建含完整 `sources` 的 YAML → 验证 4 个源全部加载正确<br>2. 创建只有 `skills_root` 的 YAML → 验证自动构造 1 个 legacy 源<br>3. 不创建任何配置文件 → 验证默认构造 1 个 legacy 源<br>4. 验证 `get_source("hermes")` 返回的 `SkillSourceConfig` 中 platform="hermes"<br>5. 验证 `active_platforms` 返回 `["hermes", "openclaw"]` (去重后) |
+| **通过标准** | 5 个场景全部通过，向后兼容测试通过 |
+
+---
+
+### T8.2 — 日志系统 `src/log.py` + platform 字段
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `LogEntry` 新增 `platform` 字段，`to_json()` 序列化包含该字段，`use_source` 新增 `"plugin"` 枚举值 |
+| **产出文件** | `src/log.py`（部分） |
+| **完成标准** | 1. `LogEntry(platform="hermes")` → JSON 包含 `"platform": "hermes"`<br>2. `LogEntry(platform=None)` → JSON 不含 platform 字段（向后兼容）<br>3. `LogEntry(use_source="plugin")` → JSON 包含 `"use_source": "plugin"`<br>4. 现有 `LogEntry(use_source="watch")` 仍然正确序列化为 `"use_source": "watch"`<br>5. 现有 test_log.py 全部通过（向后兼容） |
+| **测试方法** | `tests/test_log.py` 新增：<br>1. `python -c "from src.log import LogEntry, OpType; e=LogEntry(ts='...', op=OpType.USE, skill='test', category='t', platform='openclaw', use_source='plugin'); print(e.to_json())"`<br>2. 验证 JSON 含 `"platform": "openclaw"` 和 `"use_source": "plugin"`<br>3. 创建无 platform 的 LogEntry → 验证 JSON 不含 platform<br>4. 运行完整 test_log.py → 确认 0 失败 |
+| **通过标准** | JSON 序列化正确，新旧格式兼容，全部已有测试通过 |
+
+---
+
+### T8.3 — SQLite Schema v3 + platform 列
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `StatsDB.init_schema()` 升级为 Schema v3：`skills` 表新增 `platform` 和 `source_key` 列 + 复合主键 `(name, platform, source_key)`；`daily_stats` 和 `daily_usage` 表新增同名列 + 复合主键；新增 `idx_skills_platform` 和 `idx_skills_source_key` 索引 |
+| **产出文件** | `src/db.py`（部分） |
+| **完成标准** | 1. 全新 `init_schema()` → 5 表 8 索引全部创建完成<br>2. `skills` 表 DDL 包含 `platform TEXT NOT NULL` 和 `source_key TEXT NOT NULL`<br>3. `skills` 表主键为 `(name, platform, source_key)` 复合主键<br>4. `daily_stats` 和 `daily_usage` 表主键包含 platform 和 source_key<br>5. 同名的两个 skill（如 hermes 与 openclaw 各有 defuddle）可共存 |
+| **测试方法** | `tests/test_db.py` 新增：<br>1. 初始化 Schema v3 → `.tables` 查询确认 5 表<br>2. `PRAGMA index_list` 确认 8 个索引<br>3. 插入两条同名不同 platform 的 skill 记录 → 两条都存在<br>4. `PRAGMA table_info(skills)` 确认 platform 和 source_key 列存在<br>5. 重复调用 `init_schema()` → 不报错（幂等） |
+| **通过标准** | Schema v3 完全匹配 DESIGN.md §2.4.1，同名跨平台 skill 正常共存 |
+
+---
+
+### T8.4 — SQLite 查询 API + platform 过滤
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `StatsDB.global_stats()`, `top_skills()`, `top_used_skills()`, `skill_detail()`, `skill_list()`, `trends()`, `usage_trends()` 全部增加可选的 `platform` 参数。`platform=None` 返回全局聚合；`platform="hermes"` 只返回 hermes 数据。 |
+| **产出文件** | `src/db.py`（部分） |
+| **完成标准** | 1. `global_stats(platform="hermes")` → 只统计 platform=hermes 的记录<br>2. `global_stats(platform=None)` → 统计所有平台（与 v1.0.0 行为一致）<br>3. `skill_list(platform="openclaw", sort_by="use_count")` → 只返回 openclaw 的 skill<br>4. `skill_detail("defuddle", platform="openclaw")` → 返回 openclaw 的 defuddle<br>5. `trends(days=30, platform="hermes")` → 只返回 hermes 的 daily_stats<br>6. `usage_trends(days=7, platform="openclaw")` → 只返回 openclaw 的 daily_usage |
+| **测试方法** | `tests/test_db.py` 新增：<br>1. 插入 hermes + openclaw 各 3 条 skill 数据<br>2. 逐个方法测试 platform 过滤精度<br>3. `platform=None` 验证返回总数为 6（两平台之和）<br>4. `platform="hermes"` 验证返回 3<br>5. 不传 platform 参数（默认值）验证与 `None` 相同 |
+| **通过标准** | 每个查询 API 的 platform 过滤正确，默认行为与 v1.0.0 完全一致 |
+
+---
+
+### T8.5 — 多源文件系统路由
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 实现 `_find_skill_root(config, skill_name, platform)` 函数：根据 platform 查找指定 skill 所在的源目录。支持跨源同名 skill 的精确查找。 |
+| **产出文件** | `src/api.py`（部分）或 `src/utils.py`（新增） |
+| **完成标准** | 1. `_find_skill_root(config, "defuddle", platform="openclaw")` → 返回 openclaw 对应的根目录<br>2. `_find_skill_root(config, "defuddle", platform=None)` → 返回第一个找到的目录（优先级：hermes > openclaw-workspace > openclaw-installed > openclaw-builtin）<br>3. 不存在的 skill + 指定 platform → 返回 None<br>4. 不存在的 skill + 不指定 platform → 返回 None |
+| **测试方法** | 用 fixtures 目录模拟多源结构：<br>1. 在 hermes 源和 openclaw 源各放一个同名 skill → 验证指定 platform 精确查找<br>2. 验证未指定 platform 时按优先级查找<br>3. 验证不存在的 skill 返回 None |
+| **通过标准** | 4 个场景全部正确，精确查找优先、全局查找按优先级降级 |
+
+---
+
+### 🏁 检查点 M8：向石通汇报
+
+> ⚠️ **到达里程碑 M8。停止编码，执行以下检查，然后汇报。**
+
+**自检清单**：
+- [ ] 本阶段 5 个任务 (T8.1–T8.5) 已全部完成
+- [ ] 所有测试通过（pytest 零失败）
+- [ ] 新增文件已提交到 Git
+
+**汇报内容**：
+1. config.py 多源加载：展示 4 个源配置 + 向后兼容
+2. LogEntry platform 字段序列化测试结果
+3. Schema v3 建表结果：5 表 8 索引 + 同名跨平台 skill 共存
+4. 查询 API platform 过滤测试结果
+5. 多源路由测试结果
+6. 下一阶段 M9（OpenClaw 平台适配 4 个任务）准备做什么
+
+**汇报后等待石通确认是否继续。**
+
+---
+
+## 阶段 M9：OpenClaw 平台适配
+
+### T9.1 — 多源快照引擎 `src/snapshot.py`
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 将 `snapshot(init=False)` 改为循环多源：支持 `source_key` 参数指定单个源，不指定时循环所有源。每个源独立 diff/日志/同步/镜像/Git。 |
+| **产出文件** | `src/snapshot.py`（更新） |
+| **完成标准** | 1. `snapshot(source_key="hermes", init=True)` → 只扫描 Hermes 源并建立基线<br>2. `snapshot()`（无参数）→ 循环所有 `watch_enabled=true` 的源<br>3. 每个源写入的日志条目含对应的 `platform` 和 `source_key` 字段<br>4. 每个源的文件镜像到 `data/skills/<source_key>/`<br>5. 每个源的 Git commit message 含源标签<br>6. `readonly=true` 的源被跳过（不扫描、不写入）<br>7. CLI `hss snapshot --source hermes` 触发指定源 |
+| **测试方法** | `tests/test_snapshot.py` 新增：<br>1. 用 fixtures 模拟 2 个源（hermes-like + openclaw-like）<br>2. `snapshot(source_key="hermes", init=True)` → 验证 hermes 基线 data/skills/hermes/<br>3. `snapshot(source_key="openclaw-workspace", init=True)` → 验证 openclaw 基线 data/skills/openclaw-workspace/<br>4. `snapshot()`（无参）→ 验证循环两个源<br>5. 验证日志中的 platform 和 source_key 字段<br>6. readonly 源 → 验证跳过 |
+| **通过标准** | 多源隔离正确，日志字段完整，readonly 正确处理 |
+
+---
+
+### T9.2 — OpenClaw Skill 扫描器
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 实现 OpenClaw 源的扫描逻辑：扁平结构（无 cat/ 层级）的 skill 检测；`_meta.json` 和 `.clawhub/origin.json` 元数据读取；symlink 解析（resolve_symlinks=true 时）；同名 skill 跨源去重。 |
+| **产出文件** | `src/snapshot.py` + `src/info.py`（更新） |
+| **完成标准** | 1. 扁平目录下每个含 SKILL.md 的子目录识别为一个 skill<br>2. `data/skills/openclaw-builtin/` 下读取 `_meta.json` 时提取 ownerId/slug/version<br>3. symlink 解析：`benchmark -> gstack/benchmark` 时，tree_hash 解析到实际路径，避免重复<br>4. 去重：同一源内同名 skill → 仅保留第一个<br>5. 分类统一为 `"openclaw"`，source 按源区分 `builtin`/`installed`/`workspace`<br>6. `hss info weather --platform openclaw` 能正确显示 OpenClaw 的 metadata |
+| **测试方法** | `tests/test_snapshot.py` 新增：<br>1. 创建 openclaw 模拟目录（含 flat SKILL.md + _meta.json + symlink）<br>2. `snapshot(init=True)` → 验证每个 skill 的 category=`"openclaw"`<br>3. 验证 symlink 解析后哈希与真实文件一致<br>4. 验证 _meta.json 中 ownerId 出现在 SQLite records 中<br>5. `hss info` 验证 OpenClaw 特有字段正确显示 |
+| **通过标准** | 扁平结构正确扫描，symlink 正确解析，_meta.json 元数据保留 |
+
+---
+
+### T9.3 — 多目录监听 `src/watcher.py`
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `watch()` 改为为每个 `watch_enabled=true` 的源启动独立的 `Observer`。每个 handler 收到变更/使用事件时携带 platform 标签。 |
+| **产出文件** | `src/watcher.py`（更新） |
+| **完成标准** | 1. `watch()` 循环所有 `watch_enabled=true` 的源，每个源启动一个 Observer<br>2. 每个 Observer 的 handler 的 `on_use` 回调写入的日志含对应 `platform` 字段<br>3. 每个 Observer 的 `on_change` 回调调用 `snapshot(source_key=...)` 只处理对应源<br>4. `watch_enabled=false` 的源不启动 Observer<br>5. `Ctrl+C` 优雅停止所有 Observer<br>6. 启动时打印每个源的观察状态 |
+| **测试方法** | 终端手动验证：<br>1. `hss watch` → 输出 "👁️ Watching Hermes Agent: ~/.hermes/skills" "👁️ Watching OpenClaw Workspace: ~/.openclaw/workspace/skills"<br>2. 在 OpenClaw workspace 修改一个 SKILL.md → 验证触发 snapshot，日志含 `platform="openclaw"`<br>3. `Ctrl+C` → 优雅退出，无残留进程 |
+| **通过标准** | 多目录监听正确，事件携带正确 platform，退出干净 |
+
+---
+
+### T9.4 — Diff 模块 symlink 解析
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `src/diff.py` 的 `tree_hash()` 在检测到 symlink 时，根据配置决定是否解析到真实路径。 |
+| **产出文件** | `src/diff.py`（更新） |
+| **完成标准** | 1. `tree_hash(root, resolve_symlinks=True)` → symlink 文件解析到真实路径后哈希（内容哈希）<br>2. `tree_hash(root, resolve_symlinks=False)` → symlink 文件按路径哈希（stub 哈希）<br>3. symlink 指向不存在文件时 → 记录警告，按 symlink 本身哈希处理<br>4. 非 symlink 文件不受影响 |
+| **测试方法** | `tests/test_diff.py` 新增：<br>1. 创建目录含 `real_file.md` + `link -> real_file.md`<br>2. `tree_hash(root, resolve_symlinks=True)` → link 的 hash 等于 real_file 的 hash<br>3. `tree_hash(root, resolve_symlinks=False)` → link 的 hash 不等于 real_file 的 hash |
+| **通过标准** | resolve_symlinks 两种模式行为正确 |
+
+---
+
+### 🏁 检查点 M9：向石通汇报
+
+> ⚠️ **到达里程碑 M9。停止编码，执行以下检查，然后汇报。**
+
+**自检清单**：
+- [ ] 本阶段 4 个任务 (T9.1–T9.4) 已全部完成
+- [ ] 所有测试通过（pytest 零失败）
+- [ ] 新增文件已提交到 Git
+
+**汇报内容**：
+1. `hss snapshot --source hermes --init` 结果
+2. `hss snapshot --source openclaw-workspace --init` 结果
+3. `hss snapshot`（循环多源）结果
+4. `hss info weather --platform openclaw` 显示 OpenClaw 特有字段
+5. symlink 解析测试结果
+6. 下一阶段 M10（OpenClaw Hook 插件 3 个任务）准备做什么
+
+**汇报后等待石通确认是否继续。**
+
+---
+
+## 阶段 M10：OpenClaw Hook 插件
+
+### T10.1 — 插件骨架 `plugins/hss-skill-tracker/`
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 创建 OpenClaw 插件目录结构：`SKILL.md`（插件描述 + 元数据）、`package.json`（npm 包声明 + `openclaw.hooks` 字段）、`tsconfig.json`（TypeScript 配置）、`README.md`（安装说明） |
+| **产出文件** | `plugins/hss-skill-tracker/SKILL.md`<br>`plugins/hss-skill-tracker/package.json`<br>`plugins/hss-skill-tracker/tsconfig.json`<br>`plugins/hss-skill-tracker/README.md` |
+| **完成标准** | 1. `SKILL.md` 包含完整的 YAML frontmatter（name/description/metadata.openclaw.emoji/events）<br>2. `package.json` 的 `openclaw.hooks` 字段指向 handler 路径<br>3. `tsconfig.json` 继承 OpenClaw 插件 SDK 类型<br>4. `README.md` 包含安装命令和卸载方法<br>5. `openclaw hooks list` 能识别此插件（安装后） |
+| **测试方法** | 1. `openclaw plugins list` 验证插件可见<br>2. `openclaw hooks list` 验证 `hss-skill-tracker` hook 出现在列表中 |
+| **通过标准** | 插件可被 OpenClaw 识别，hook 列表中可见 |
+
+---
+
+### T10.2 — 插件 Handler `after_tool_call`
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 实现 `handler.ts`：在 `after_tool_call` 中提取 `toolName`，通过命名规范映射到 Skill 名称，追加 JSONL 到 `skill_ops.log`。 |
+| **产出文件** | `plugins/hss-skill-tracker/handler.ts` |
+| **完成标准** | 1. `after_tool_call` 触发时提取 `event.toolName`<br>2. `toolName` → Skill 名称映射：`"defuddle_parse"` → `"defuddle"`（前缀匹配）<br>3. 映射成功时写入一条 JSONL 到 `~/.hermes/logs/skill_ops.log`<br>4. JSONL 行格式：`{"ts":"...","op":"use","skill":"defuddle","category":"openclaw","platform":"openclaw","use_source":"plugin","tool_name":"defuddle_parse"}`<br>5. 映射失败时不写入（不产生噪音）<br>6. 日志文件不存在时自动创建父目录<br>7. 写入失败时不抛出异常（try/catch 保护）<br>8. 映射表支持动态更新（后续可通过配置添加新映射） |
+| **测试方法** | 1. 安装插件到 OpenClaw → 启动 OpenClaw<br>2. 发起一个依赖 OpenClaw skill 的对话（如调用 weather skill）<br>3. 验证 `~/.hermes/logs/skill_ops.log` 新增一行 `op=use, platform=openclaw, use_source=plugin`<br>4. 解析该行 JSON → 验证 project 字段存在 |
+| **通过标准** | 工具调用后正确写入 use 日志，格式符合 REQUIREMENTS.md F20 规范 |
+
+---
+
+### T10.3 — 插件安装脚本 + 集成验证
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 编写插件安装脚本 `scripts/install-hss-plugin.sh`，支持 `install`、`link`、`uninstall`、`status` 子命令。编写集成测试验证插件与 hss 的端到端联通。 |
+| **产出文件** | `scripts/install-hss-plugin.sh`<br>`tests/test_plugin_integration.py` |
+| **完成标准** | 1. `install-hss-plugin.sh install` → 将插件安装到 OpenClaw<br>2. `install-hss-plugin.sh link` → 链接本地开发目录<br>3. `install-hss-plugin.sh status` → 显示插件状态（已安装/未安装）<br>4. `install-hss-plugin.sh uninstall` → 移除插件<br>5. 集成测试验证：创建模拟 use 事件写入 → hss db-sync 后 SQLite 中 use_count 正确增加<br>6. 集成测试验证：平台过滤后数据正确 |
+| **测试方法** | 1. `bash scripts/install-hss-plugin.sh install` → 无报错<br>2. `openclaw hooks list | grep hss-skill-tracker` → 可见<br>3. 手动写入 use 日志行 → `hss db-sync` → `hss info defuddle --platform openclaw` → 验证 use_count 增加<br>4. `bash scripts/install-hss-plugin.sh uninstall` → 无报错 |
+| **通过标准** | 安装/卸载/状态检查全部通过，集成端到端验证通过 |
+
+---
+
+### 🏁 检查点 M10：向石通汇报
+
+> ⚠️ **到达里程碑 M10。停止编码，执行以下检查，然后汇报。**
+
+**自检清单**：
+- [ ] 本阶段 3 个任务 (T10.1–T10.3) 已全部完成
+- [ ] 所有测试通过（pytest 零失败）
+- [ ] 新增文件已提交到 Git
+
+**汇报内容**：
+1. `openclaw hooks list` 输出含 `hss-skill-tracker`
+2. 模拟工具调用后 skill_ops.log 新增行展示
+3. `hss stats --platform openclaw --top-uses` 结果
+4. 安装/卸载脚本演示
+5. 下一阶段 M11（CLI + Dashboard 平台筛选 4 个任务）准备做什么
+
+**汇报后等待石通确认是否继续。**
+
+---
+
+## 阶段 M11：CLI + Dashboard 平台筛选
+
+### T11.1 — CLI `--platform` 参数
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `cli.py` 中 `stats`（含 `--top-uses`）、`info`、`list`、`log`、`track-use` 子命令全部增加 `--platform` 可选参数。`hss snapshot` 增加 `--source` 参数指定单源。 |
+| **产出文件** | `src/cli.py`（更新）<br>`src/stats.py`（更新）<br>`src/info.py`（更新） |
+| **完成标准** | 1. `hss stats --platform openclaw` → 只显示 openclaw 平台的统计<br>2. `hss stats --platform hermes` → 只显示 hermes 平台<br>3. `hss stats`（无 platform）→ 显示所有平台的汇总<br>4. `hss info defuddle --platform openclaw` → 显示 openclaw 的 defuddle<br>5. `hss info defuddle`（无 platform）→ 按优先级自动查找<br>6. `hss list --platform openclaw` → 只列出 openclaw 的 skill<br>7. `hss log --platform openclaw` → 只显示 openclaw 的事件<br>8. `hss track-use defuddle --platform openclaw` → 写入 platform=openclaw 的 use 日志<br>9. `hss snapshot --source hermes` → 只对 hermes 源执行快照<br>10. 无效的 platform 值 → 友好错误提示 + 列出可用平台 |
+| **测试方法** | 终端手动验证 + pytest：<br>1. 用 fixture 数据库（含两平台数据）运行各命令<br>2. 验证 `--platform` 过滤后的输出行数/数字<br>3. 验证无 `--platform` 时的输出包含所有平台<br>4. 验证无效 platform 的错误提示 |
+| **通过标准** | 全部 10 个 CLI 场景正确执行 |
+
+---
+
+### T11.2 — API `?platform=` 参数
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `/api/stats`, `/api/skills`, `/api/skills/<name>`, `/api/trends`, `/api/usage`, `/api/top-uses`, `/api/events` 全部增加 `?platform=` 查询参数。新增 `/api/platforms` 端点。 |
+| **产出文件** | `src/api.py`（更新） |
+| **完成标准** | 1. `GET /api/stats?platform=openclaw` → data 中只含 openclaw 的统计<br>2. `GET /api/stats`（无 platform） → 包含所有平台的统计<br>3. `GET /api/skills?platform=hermes` → 只返回 hermes 的 skill<br>4. `GET /api/skills/defuddle?platform=openclaw` → 只返回 openclaw 的 defuddle<br>5. `GET /api/skills/defuddle`（无 platform）→ 按优先级返回（hermes 优先）<br>6. `GET /api/trends?platform=openclaw&days=30` → 过滤正确<br>7. `GET /api/usage?platform=hermes&days=7` → 过滤正确<br>8. `GET /api/top-uses?platform=openclaw&n=5` → 正确<br>9. `GET /api/events?platform=openclaw&limit=10` → 只返回 platform=openclaw 的事件<br>10. `GET /api/platforms` → 返回 `[{key:"", label:"All Platforms"}, {key:"hermes",...}, {key:"openclaw",...}]` |
+| **测试方法** | `tests/test_api.py` 新增：<br>1. 用 TestClient 逐个端点测试 + platform 参数<br>2. 验证每个端点返回的 JSON data 中内容已过滤<br>3. 验证 `platform` 缺失时返回全量数据<br>4. `/api/platforms` 验证 |
+| **通过标准** | 全部 10 个 API 场景正确，与 v1.0.0 兼容（不传 platform 时行为一致） |
+
+---
+
+### T11.3 — Dashboard 平台切换器
+
+| 项 | 内容 |
+|------|------|
+| **范围** | `templates/base.html` 导航栏新增平台切换器（`All | 🅷 Hermes | 🅾 OpenClaw` 下拉选择器）。切换后：统计卡片、趋势图、排行榜、分类分布、事件列表全部按选定平台刷新。 |
+| **产出文件** | `templates/base.html`（更新）<br>`templates/dashboard.html`（更新）<br>`templates/skills.html`（更新）<br>`templates/skill_detail.html`（更新）<br>`static/app.css`（更新，+ 平台标签样式） |
+| **完成标准** | 1. 导航栏右侧有平台切换器，默认 `All Platforms`<br>2. 切换为 `Hermes` → 所有统计/图表/列表只显示 hermes 数据<br>3. 切换为 `OpenClaw` → 只显示 openclaw 数据<br>4. 切换回 `All Platforms` → 显示全局聚合数据<br>5. 切换时图表平滑过渡（Chart.js update 而非重建）<br>6. 切换后 API 调用携带 `?platform=` 参数<br>7. Skill 列表页中每个 skill 前有平台小标签（`H` / `O`）<br>8. Skill 详情页顶部显示平台标签<br>9. 切换器状态保存在 `sessionStorage`，刷新页面保持选择<br>10. 平台切换器首次渲染时从 `/api/platforms` 获取平台列表 |
+| **测试方法** | 浏览器手动验证：<br>1. 加载 Dashboard → 默认 All Platforms<br>2. 切换到 Hermes → 卡片数字变化，图表缩小<br>3. 切换到 OpenClaw → 卡片数字变化<br>4. 切换回 All → 数字恢复汇总<br>5. 查看 Skills 列表 → 检查平台标签呈现<br>6. 刷新页面 → 平台选择保持<br>7. 查看 Network 请求 → API 参数正确带 `?platform=` |
+| **通过标准** | 平台切换器工作正常，数据过滤正确，UI 过渡流畅 |
+
+---
+
+### T11.4 — Skill 详情页多源路由
+
+| 项 | 内容 |
+|------|------|
+| **范围** | Skill 详情页根据前端传入的 platform 参数，在对应源的文件系统中查找 SKILL.md 并渲染。文件清单也读取对应源的目录。 |
+| **产出文件** | `templates/skill_detail.html`（更新）<br>`src/api.py`（更新） |
+| **完成标准** | 1. `GET /skills/defuddle?platform=openclaw` → 渲染 openclaw 的 defuddle 的 SKILL.md<br>2. `GET /skills/defuddle?platform=hermes` → 渲染 hermes 的 defuddle 的 SKILL.md（如果存在）<br>3. `GET /skills/defuddle`（无 platform）→ 按优先级渲染第一个找到的<br>4. 不存在的 skill → 404 页面<br>5. 文件清单路径正确指向对应源的目录<br>6. 变更时间线使用 skill_ops.log grep 该 skill+platform |
+| **测试方法** | 浏览器手动验证：<br>1. 打开 `http://127.0.0.1:8742/skills/defuddle?platform=openclaw`<br>2. 查看文档内容与对应源一致<br>3. 查看文件清单路径正确（指向 openclaw 源）<br>4. 查看变更时间线只有该平台的事件 |
+| **通过标准** | 多源路由正确，文档、文件、时间线全部对应正确源 |
+
+---
+
+### 🏁 检查点 M11：向石通汇报
+
+> ⚠️ **到达里程碑 M11。停止编码，执行以下检查，然后汇报。**
+
+**自检清单**：
+- [ ] 本阶段 4 个任务 (T11.1–T11.4) 已全部完成
+- [ ] 所有测试通过（pytest 零失败）
+- [ ] 新增文件已提交到 Git
+
+**汇报内容**：
+1. 完整 CLI 平台命令演示：`--platform` 参数的 stats/info/list/log/track-use<br>2. API `?platform=` 参数演示（curl 请求+响应）<br>3. Dashboard 平台切换器演示（All → Hermes → OpenClaw 切换）<br>4. Skill 详情页跨平台渲染（同名 skill 不同内容）<br>5. 当前 Git log<br>6. 下一阶段 M12（集成测试 + v1.0.1 发布 3 个任务）准备做什么
+
+**汇报后等待石通确认是否继续。**
+
+---
+
+## 阶段 M12：集成测试 + v1.0.1 发布
+
+### T12.1 — 跨平台端到端集成测试
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 新增 `tests/test_multi_source.py`，模拟双平台 fixture 目录，覆盖：多源 init → 增量 snapshot → 平台过滤查询 → serve API → 全流程一致性。 |
+| **产出文件** | `tests/test_multi_source.py`<br>`tests/fixtures/openclaw_source/`（新增 OpenClaw 模拟 Skill 目录） |
+| **完成标准** | 1. 多源 init：两个源各 3 个 skill → 6 条日志 + 6 条 SQLite 记录<br>2. 跨源同名 skill（两个平台各有 defuddle）→ SQLite 中 2 条记录，platform 不同<br>3. `global_stats(platform="hermes")` 返回 3<br>4. `global_stats(platform="openclaw")` 返回 3<br>5. `global_stats()` 返回 6<br>6. 增量 snapshot：在 openclaw 源新增 1 个 skill → 只有 openclaw 产生 1 条 create 日志<br>7. serve API 平台过滤响应正确 |
+| **测试方法** | `pytest tests/test_multi_source.py -v` |
+| **通过标准** | ≥11 个测试全部通过（每个验收标准对应 1 个测试） |
+
+---
+
+### T12.2 — Schema v2 → v3 迁移测试
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 实现 `StatsDB.migrate_v2_to_v3()` 方法：检测当前 schema 版本，如果是 v2 则执行 `ALTER TABLE` 添加 platform 和 source_key 列，设置默认值。编写迁移测试。 |
+| **产出文件** | `src/db.py`（更新）<br>`tests/test_db_migration.py` |
+| **完成标准** | 1. 检测到 Schema v2 → 打印 "Performing Schema v2 → v3 migration..."<br>2. `ALTER TABLE skills ADD COLUMN platform TEXT` → 成功<br>3. 已有记录的 platform 默认值为 `"legacy"`<br>4. 已有记录的 source_key 默认值为 `"default"`<br>5. 迁移后新创建的记录使用 Schema v3<br>6. 已经是 Schema v3 时跳过迁移<br>7. 迁移后所有已有测试通过 |
+| **测试方法** | `tests/test_db_migration.py`：<br>1. 创建 Schema v2 的数据库并插入数据<br>2. 执行 `migrate_v2_to_v3()` → 验证 platform 列存在<br>3. 已有记录的 platform = "legacy"<br>4. 再次执行 → 不报错（幂等）<br>5. 运行完整 test_db.py → 全部通过 |
+| **通过标准** | Schema v2 → v3 迁移正确，数据不丢失，幂等，已有测试全部通过 |
+
+---
+
+### T12.3 — v1.0.1 发布准备
+
+| 项 | 内容 |
+|------|------|
+| **范围** | 更新 `pyproject.toml` 版本号 → 1.0.1；更新 `config.yaml` 默认配置包含 sources 多源配置；更新 README.md 版本标签；更新 `scripts/deploy.py` 支持多源模式下初始化的源选择；运行全量测试确认无回归；生成发布标签。 |
+| **产出文件** | `pyproject.toml`（版本更新）<br>`config.yaml`（多源配置）<br>`scripts/deploy.py`（更新）<br>`README.md`（版本标签） |
+| **完成标准** | 1. `pyproject.toml` 中 version = "1.0.1"<br>2. `config.yaml` 包含所有 4 个 source 的完整配置<br>3. `config.yaml` 中仍保留 `skills_root` 字段向后兼容<br>4. `deploy.py` 在初始化时展示源选择提示（默认全部初始化）<br>5. `pytest -v` → 全部测试通过（92 + ~30 个新测试 = ~122）<br>6. `git tag v1.0.1` 生成<br>7. `hss --version` 或 `hss config` 显示版本 1.0.1 |
+| **测试方法** | 1. `pytest -v` 运行全量测试<br>2. `hss config` 验证版本<br>3. `git tag -l` 验证 tag 存在 |
+| **通过标准** | 全部 ~122 个测试通过，版本号正确，配置完整，tag 存在 |
+
+---
+
+### 🏁 检查点 M12：向石通汇报（最终里程碑）
+
+> ⚠️ **到达最终里程碑 M12。停止编码，执行以下检查，然后汇报。**
+
+**自检清单**：
+- [ ] 本阶段 3 个任务 (T12.1–T12.3) 已全部完成<br>
+- [ ] v1.0.1 全部 19 个任务完成<br>
+- [ ] 所有测试通过（pytest 零失败，~122 个用例）<br>
+- [ ] 新增文件已提交到 Git<br>
+- [ ] Git tag v1.0.1 已生成
+
+**汇报内容**：
+1. 全量测试结果（pytest -v 输出）<br>
+2. 跨平台 E2E 演示：<br>
+   - `hss snapshot --source hermes --init`<br>
+   - `hss snapshot --source openclaw-workspace --init`<br>
+   - `hss stats --platform hermes --top-uses 10`<br>
+   - `hss stats --platform openclaw --top-uses 10`<br>
+   - `hss stats`（双平台合并）<br>
+3. Schema v2 → v3 迁移验证<br>
+4. Dashboard 平台切换器演示<br>
+5. `openclaw plugins list | grep hss-skill-tracker` 插件状态<br>
+6. Git log + v1.0.1 tag<br>
+7. 项目文件结构（`find . -not -path './.git/*' -not -path './.venv/*' -not -path './__pycache__/*' | sort`）<br>
+8. 准备合并到 main 分支并发布 v1.0.1
+
+**汇报后等待石通确认是否完成。**
+
+---
+
+## v1.0.1 任务依赖关系
+
+```
+M8: (基础层: 配置+日志+DB)
+T8.1 (config 多源) ──┬── T8.2 (LogEntry platform)
+                      ├── T8.3 (Schema v3)
+                      ├── T8.4 (DB 查询 platform 过滤) ── T11.1 (CLI --platform)
+                      └── T8.5 (文件路由) ── T11.2 (API --platform) ── T11.3 (Dashboard 切换器)
+                                                                    └── T11.4 (详情页路由)
+
+M9: (适配层: snapshot+watcher+diff)
+T8.1 ── T9.1 (多源 snapshot) ──┬── T9.2 (OpenClaw scanner)
+                                ├── T9.3 (多目录 watcher)
+                                └── T9.4 (symlink diff)
+
+M10: (插件层: OpenClaw Hook)
+T9.1 ── T10.1 (插件骨架) ── T10.2 (handler) ── T10.3 (安装脚本+集成测试)
+
+M11: (交互层: CLI+API+前端)
+T8.4 ── T11.1 (CLI --platform)
+T8.5 ── T11.2 (API ?platform=) ── T11.3 (Dashboard 切换器)
+                              └── T11.4 (详情页路由)
+
+M12: (发布层)
+T8.3 ── T12.1 (跨平台 E2E) ── T12.2 (Schema 迁移测试) ── T12.3 (发布)
+```
+
+## v1.0.1 总任务统计
+
+| 阶段 | 任务数 | 预估代码量 | 涉及文件 |
+|------|--------|-----------|----------|
+| M8 多源配置 | 5 | ~150 行 Python | config.py, log.py, db.py, api.py, utils.py |
+| M9 平台适配 | 4 | ~200 行 Python | snapshot.py, watcher.py, diff.py, info.py |
+| M10 Hook 插件 | 3 | ~100 行 TypeScript + ~50 行 Shell | plugins/hss-skill-tracker/*, scripts/install-hss-plugin.sh |
+| M11 交互层 | 4 | ~120 行 Python + ~100 行 JS/HTML | cli.py, stats.py, info.py, api.py, 4 个模板, app.css |
+| M12 测试+发布 | 3 | ~200 行 Python + ~50 行配置 | test_multi_source.py, test_db_migration.py, pyproject.toml, config.yaml |
+| **合计** | **19** | **~970 行** | **~25 个文件** |
+
+---
+
+## 审查说明（v1.0.1）
+
+- 每个任务都有明确的「完成标准」「测试方法」和「验证标准」，可直接用于 code review<br>
+- 任务依赖关系见上方依赖图——标有依赖的任务必须按顺序执行<br>
+- M8 是最关键阶段（配置+日志+DB），必须先完成再进入 M9-M11<br>
+- M10（Hook 插件）和 M11（Dashboard 平台切换器）无依赖关系，可并行<br>
+- 最终里程碑 M12 必须等 M8-M11 全部完成、测试全部通过后才能开始<br>
+- 向后兼容保证：任何变更必须通过原有 92 个测试
